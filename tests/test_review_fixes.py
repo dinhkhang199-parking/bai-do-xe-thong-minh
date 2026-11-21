@@ -51,7 +51,8 @@ def test_distinct_serial_letters_and_digits_do_not_share_ticket_identity(tmp_pat
     assert result["match_result"] == "MISMATCH"
     assert result["status"] == "NEEDS_REVIEW"
     result = parking_service.vehicle_exit(two["ticket_id"], "30a8 12345", ocr_confidence=0.99)
-    assert result["status"] == "COMPLETED"
+    assert result["status"] == "EXIT_APPROVED"
+    assert parking_service.confirm_departure(two["ticket_id"], "operator")["success"]
 
 
 @pytest.mark.parametrize(

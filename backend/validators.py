@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 from backend.plate_format import format_confirmed_plate
@@ -8,6 +9,13 @@ MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024
 
 class ValidationError(ValueError):
     pass
+
+
+def normalize_rfid_uid(value: str) -> str:
+    code = value.strip()
+    if not re.fullmatch(r"[0-9A-Fa-f]{1,64}", code):
+        raise ValidationError("Mã thẻ RFID phải gồm các chữ số hoặc ký tự A–F (tối đa 64 ký tự).")
+    return code.upper()
 
 
 def validate_image_extension(filename: str) -> str:

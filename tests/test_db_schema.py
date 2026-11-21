@@ -18,7 +18,7 @@ def test_apply_migrations_creates_schema_version(tmp_path):
     conn.close()
 
     assert row is not None
-    assert row[0] == 6
+    assert row[0] == 8
 
 
 def test_apply_migrations_is_idempotent(tmp_path):
@@ -30,7 +30,7 @@ def test_apply_migrations_is_idempotent(tmp_path):
     rows = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
     conn.close()
 
-    assert rows == [(1,), (2,), (3,), (4,), (5,), (6,)]
+    assert rows == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
 
 
 def test_apply_migrations_migrates_legacy_schema(tmp_path):
@@ -86,6 +86,7 @@ def test_apply_migrations_migrates_legacy_schema(tmp_path):
         parking_columns
     )
     assert "is_active" in user_columns
+    assert {"rfid_uid", "fee_cutoff_at", "departed_at"}.issubset(parking_columns)
     assert migrated_confidence == 0.87
     assert is_active == 1
 
@@ -101,6 +102,7 @@ def test_apply_migrations_creates_indexes(tmp_path):
     index_names = {row[1] for row in rows}
     assert "idx_parking_logs_status_entry_time" in index_names
     assert "idx_parking_logs_entry_time" in index_names
+    assert any(r[1] == "idx_open_rfid" and r[2] and r[4] for r in rows)
 
 
 def test_apply_migrations_adds_ocr_engine_columns(tmp_path):

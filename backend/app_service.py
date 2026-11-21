@@ -87,6 +87,8 @@ def confirm_vehicle_entry(
     ocr_review_required: bool | None = None,
     actor=None,
     vehicle_type: str = "motorcycle",
+    lane_id: str | None = None,
+    rfid_uid: str | None = None,
 ):
     validated_plate = validate_plate_text(plate_text)
     if ocr_review_required is None:
@@ -94,6 +96,8 @@ def confirm_vehicle_entry(
     return vehicle_entry(
         validated_plate,
         vehicle_type=vehicle_type,
+        lane_id=lane_id,
+        rfid_uid=rfid_uid,
         image_path=image_path,
         detected_path=detected_path,
         plate_path=plate_path,
@@ -119,6 +123,7 @@ def confirm_vehicle_exit(
     manual_override: bool = False,
     ocr_review_required: bool | None = None,
     actor=None,
+    rfid_uid: str | None = None,
 ):
     validated_ticket = validate_ticket_id(ticket_id)
     validated_plate = validate_plate_text(plate_text)
@@ -127,6 +132,7 @@ def confirm_vehicle_exit(
     return vehicle_exit(
         validated_ticket,
         validated_plate,
+        rfid_uid=rfid_uid,
         image_path=image_path,
         detected_path=detected_path,
         plate_path=plate_path,

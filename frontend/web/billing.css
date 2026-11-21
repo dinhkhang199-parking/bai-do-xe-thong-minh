@@ -308,6 +308,7 @@
 .mb-qr-display .mb-transfer-qr {
   margin-bottom: 6px;
 }
+.ticket-dialog[data-payment-mode='mb'] .ticket-qr-label,
 .ticket-dialog[data-payment-mode='mb'] .ticket-pass .ticket-qr-image,
 .ticket-dialog[data-payment-mode='mb'] .ticket-pass .row-actions {
   display: none;
@@ -403,6 +404,7 @@
   body.printing-ticket .ticket-qr-image {
     width: 55mm;
   }
+  body.printing-ticket #ticket-dialog .ticket-qr-label,
   body.printing-ticket #ticket-dialog .ticket-qr-image {
     display: block !important;
   }

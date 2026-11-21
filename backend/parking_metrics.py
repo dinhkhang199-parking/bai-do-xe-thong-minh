@@ -28,7 +28,9 @@ def build_parking_kpis(df_logs: pd.DataFrame) -> ParkingKpis:
     match = (
         df_logs["match_result"] if "match_result" in df_logs.columns else pd.Series([], dtype=str)
     )
-    active = int((status == parking_service.ACTIVE_STATUS).sum())
+    active = int(
+        status.isin([parking_service.ACTIVE_STATUS, parking_service.EXIT_APPROVED_STATUS]).sum()
+    )
     completed = int((status == parking_service.COMPLETED_STATUS).sum())
     review = int((status == parking_service.NEEDS_REVIEW_STATUS).sum())
     cancelled = int((status == parking_service.CANCELLED_STATUS).sum())

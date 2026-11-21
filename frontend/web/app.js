@@ -1,12 +1,14 @@
-/* global bindCameraCapture, bindQRLookup, closeQuickPaymentQR, closeTicketPass, initTicketTools, openTicketPass, qrLookupMarkup, renderMB, renderPayments, renderPricing, ticketAction */
+/* global correctionQueue, bindCameraCapture, bindQRLookup, closeQuickPaymentQR, closeTicketPass, initTicketTools, money, openTicketPass, qrLookupMarkup, renderMB, renderPayments, renderPricing, renderShiftHandover, ticketAction */
 'use strict';
 
 const TOKEN_KEY = 'its_token';
+const OFFLINE_DEMO = document.documentElement?.dataset.offlineDemo === 'true';
 const REVIEW_PAGE_SIZE = 25;
 let reviewOffset = 0;
 
 const STATUS = {
   IN_PARKING: ['Đang trong bãi', 'info'],
+  EXIT_APPROVED: ['Đã duyệt · chờ xe qua', 'info'],
   COMPLETED: ['Đã hoàn tất', 'success'],
   NEEDS_REVIEW: ['Cần kiểm tra', 'warning'],
   CANCELLED: ['Đã hủy', 'danger'],
@@ -242,16 +244,22 @@ async function api(path, opts = {}) {
       if (res.ok)
         throw new Error('Máy chủ trả về dữ liệu không hợp lệ. Vui lòng thử lại.', { cause: error });
     }
+  } catch (error) {
+    if (uncertainWrite && error.name !== 'AbortError') error.uncertainWrite = true;
+    throw error;
   } finally {
     clearTimeout(deadline);
     if (!isVehicleWrite) sourceSignal?.removeEventListener('abort', cancelRequest);
   }
-  if (res.ok && (!data || typeof data !== 'object' || Array.isArray(data)))
-    throw new Error(
+  if (res.ok && (!data || typeof data !== 'object' || Array.isArray(data))) {
+    const error = new Error(
       uncertainWrite
         ? 'Chưa xác định được kết quả. Kiểm tra trạng thái trước khi gửi lại.'
         : 'Máy chủ trả về dữ liệu không hợp lệ. Vui lòng thử lại.',
     );
+    error.uncertainWrite = !!uncertainWrite;
+    throw error;
+  }
   if (!res.ok || data?.ok === false) {
     if (res.status === 401) {
       if (path === '/auth/login') throw new Error('Tên đăng nhập hoặc mật khẩu không đúng.');
@@ -285,7 +293,11 @@ async function api(path, opts = {}) {
               ? 'Tài khoản không có quyền thực hiện thao tác này.'
               : 'Yêu cầu thất bại. Kiểm tra dữ liệu rồi thử lại.');
     const reference = res.headers?.get?.('X-Request-ID');
-    throw new Error(msg + (res.status >= 500 && reference ? ' Mã tra cứu: ' + reference : ''));
+    const error = new Error(
+      msg + (res.status >= 500 && reference ? ' Mã tra cứu: ' + reference : ''),
+    );
+    error.uncertainWrite = !!uncertainWrite && res.status >= 500;
+    throw error;
   }
   if (path !== '/auth/login' && requestToken !== state.token) {
     const changed = new Error('Phiên đăng nhập đã thay đổi.');
@@ -450,6 +462,7 @@ function syncUserShell() {
 }
 
 function canView(name) {
+  if (name === 'shifts') return OFFLINE_DEMO && canWrite();
   if (['admin', 'pricing', 'mb'].includes(name)) return state.user?.role === 'admin';
   if (['entry', 'exit'].includes(name)) return canWrite();
   return !!state.user;
@@ -494,6 +507,7 @@ const VIEW_TITLES = {
   admin: 'Quản lý tài khoản',
   pricing: 'Biểu phí gửi xe',
   payments: 'Thanh toán & phiếu thu',
+  shifts: 'Bàn giao ca',
   mb: 'Kết nối MB',
 };
 
@@ -530,6 +544,7 @@ async function showView(name) {
 
 /* ====== RENDERERS ====== */
 const RENDER = {
+  shifts: () => renderShiftHandover(),
   async payments() {
     await renderPayments();
   },
@@ -552,7 +567,7 @@ const RENDER = {
     const reviewCount = k.review_tickets || 0;
     updateReviewCount(reviewCount);
     const cards = [
-      ['car', 'blue', 'Đang trong bãi', k.active_tickets ?? 0],
+      ['car', 'blue', 'Đang trong bãi', (k.active_tickets ?? 0) + reviewCount],
       ['logs', 'purple', 'Tổng vé', k.total_tickets ?? 0],
       ['check', 'green', 'Đã hoàn tất', k.completed_tickets ?? 0],
       ['review', 'orange', 'Cần kiểm tra', reviewCount],
@@ -602,22 +617,55 @@ const RENDER = {
   },
 
   async entry() {
+    const versionAtOpen = state.viewVersion;
+    const lanes = OFFLINE_DEMO ? await api('/demo/lanes') : null;
+    if (versionAtOpen !== state.viewVersion) return;
     $('#view-content').innerHTML = `
       <div class="workflow-grid" id="entry-workflow" tabindex="-1">
         <section class="card upload-card"><div class="card-heading"><h3>Ảnh biển số xe vào</h3><span class="step-chip">01</span></div>${uploadMarkup('entry')}</section>
         <section class="card details-card"><div class="card-heading"><h3>Thông tin vé</h3><span class="step-chip">02</span></div>
-          <div class="form-row vertical"><label>Loại xe<select id="entry-vehicle-type"><option value="motorcycle">Xe máy</option><option value="car">Ô tô</option></select></label><label>Biển số <span class="optional">· tự điền, có thể sửa</span><input id="entry-plate" placeholder="Chọn ảnh để tự đọc biển số" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" /></label></div>
-          <p class="field-help">Ảnh được quét tự động. Kiểm tra biển số trên ảnh rồi xác nhận một lần.</p>
+          <div class="form-row vertical"><label>Loại xe<select id="entry-vehicle-type"><option value="motorcycle">Xe máy</option><option value="car">Ô tô</option></select></label>${plateField('entry')}</div>
+          <p class="field-help">${OFFLINE_DEMO ? 'Nhìn ảnh bên trái và nhập biển số để xác nhận.' : 'Ảnh được quét tự động. Kiểm tra biển số trên ảnh rồi xác nhận một lần.'}</p>
+          ${OFFLINE_DEMO ? '<label>Làn vào và khu đỗ (giả lập)<select id="entry-lane"></select></label><button type="button" class="text-btn" id="entry-lanes-refresh">Cập nhật chỗ trống</button><p id="entry-unassigned" class="field-help" role="status" hidden></p>' : ''}
+          <label>Thẻ RFID · tùy chọn<input id="entry-rfid" autocomplete="off" spellcheck="false" placeholder="Quét mã thẻ tại đây" /></label>
+          <p class="field-help">Vé RFID cần biểu phí đang bật cho loại xe đã chọn. Để trống để cấp vé QR thông thường.</p>
           <p class="workflow-error" id="entry-error" role="alert" hidden></p>
           <button class="btn btn-primary btn-block" id="entry-submit" ${canWrite() ? '' : 'disabled'}>${icon('entry')}Xác nhận xe vào</button>
           ${workflowTools('entry')}
           ${canWrite() ? '' : '<p class="field-help">Tài khoản này có quyền xem dữ liệu.</p>'}
         </section>
       </div><div id="entry-result" class="operation-result" role="status"></div>`;
+    const lane = $('#entry-lane');
+    function showLanes({ items, unassigned }) {
+      const notice = $('#entry-unassigned');
+      notice.hidden = !unassigned;
+      notice.textContent = unassigned
+        ? `Còn ${unassigned} lượt cũ chưa xác định khu. Kiểm tra chỗ tại làn trước khi nhận xe.`
+        : '';
+      const previous = lane.value || 'V3';
+      lane.innerHTML = items
+        .map(
+          (r) =>
+            `<option value="${esc(r.lane)}">${esc(r.lane)} · Khu ${esc(r.zone)} · ${r.capacity ? r.available + '/' + r.capacity + ' chỗ trống' : 'tạm đóng'}</option>`,
+        )
+        .join('');
+      lane.value = previous;
+    }
+    async function refreshLanes() {
+      const latest = await api('/demo/lanes');
+      if (versionAtOpen === state.viewVersion) showLanes(latest);
+    }
+    if (OFFLINE_DEMO) {
+      showLanes(lanes);
+      const refresh = $('#entry-lanes-refresh');
+      refresh.addEventListener('click', () => runPending(refresh, 'Đang cập nhật…', refreshLanes));
+    }
     const upload = bindUpload('entry', { autoScan: true });
     bindWorkflow('entry', upload);
     $('#entry-submit').addEventListener('click', async () => {
-      if (!canWrite()) return;
+      if (!canWrite() || state.workflowPending) return;
+      $('#entry-result').innerHTML = '';
+      $('#toast').hidden = true;
       if (upload.isScanning()) {
         workflowError(
           'entry',
@@ -635,15 +683,22 @@ const RENDER = {
       if (!submittedPlate) {
         workflowError(
           'entry',
-          'Kiểm tra biển số tự điền hoặc nhập tay trước khi xác nhận.',
+          'Đối chiếu ảnh và nhập biển số trước khi xác nhận.',
           $('#entry-plate'),
         );
         return;
       }
       const submittedType = $('#entry-vehicle-type').value || 'motorcycle';
       const fd = new FormData();
+      const uid = $('#entry-rfid').value.trim();
+      if (uid && !/^[0-9a-f]{1,64}$/i.test(uid)) {
+        workflowError('entry', 'Mã thẻ không hợp lệ. Quét lại thẻ RFID.', $('#entry-rfid'));
+        return;
+      }
+      if (uid) fd.append('rfid_uid', uid);
       fd.append('file', f);
       fd.append('vehicle_type', submittedType);
+      if (OFFLINE_DEMO) fd.append('lane_id', lane.value);
       const cachedScan = upload.getScan();
       fd.append('ai_review_confirmed', 'true');
       if (cachedScan?.token) fd.append('scan_token', cachedScan.token);
@@ -656,16 +711,20 @@ const RENDER = {
         if (version !== state.viewVersion) return;
         const r = data.result || {};
         $('#entry-result').innerHTML =
-          `<div class="card result-card"><div class="result-icon">${icon('check')}</div><div><h3>Đã tạo vé ${esc(r.ticket_id)}</h3><span class="plate">${esc(r.plate_entry || '—')}</span> ${r.review_required ? badge('Cần đối chiếu ảnh', 'warning') : statusBadge(r.status || 'IN_PARKING')}<div class="row-actions">${ticketAction(r.ticket_id, 'Xem / in vé QR')}</div></div></div>`;
-        toast('Đã tạo vé xe vào');
+          `<div class="card result-card"><div class="result-icon">${icon('check')}</div><div><h3>Đã tạo vé ${esc(r.ticket_id)}</h3>${r.zone ? `<p>Làn ${esc(r.lane)} · Khu ${esc(r.zone)}</p>` : ''}<span class="plate">${esc(r.plate_entry || '—')}</span> ${r.review_required ? badge('Cần đối chiếu ảnh', 'warning') : statusBadge(r.status || 'IN_PARKING')}<div class="row-actions">${ticketAction(r.ticket_id, 'Xem / in vé QR')}</div></div></div>`;
+        toast('Đã tạo vé xe vào' + (r.zone ? ' · Khu ' + r.zone : ''));
+        if (OFFLINE_DEMO) refreshLanes().catch((ex) => toast(ex.message, 'error'));
         if (
           upload.getFile() === f &&
+          $('#entry-rfid').value.trim() === uid &&
           $('#entry-plate').value.trim() === submittedPlate &&
           ($('#entry-vehicle-type').value || 'motorcycle') === submittedType
         ) {
           upload.reset();
           $('#entry-plate').value = '';
           workflowDrafts.entry.plate = '';
+          $('#entry-rfid').value = '';
+          workflowDrafts.entry.uid = '';
           $('#entry-drop').focus();
         }
       });
@@ -679,15 +738,31 @@ const RENDER = {
     const items = (active.items || []).filter((t) => t.status === 'IN_PARKING');
     $('#view-content').innerHTML = `
       <div class="workflow-grid" id="exit-workflow" tabindex="-1">
-        <section class="card upload-card"><div class="card-heading"><h3>Ảnh biển số xe ra</h3><span class="step-chip">01</span></div>${uploadMarkup('exit')}</section>
+        <section class="card upload-card"><div class="card-heading"><h3>Ảnh biển số xe ra</h3><span class="step-chip">01</span></div>
+          <div id="exit-photo-pair"><figure id="exit-entry-photo" hidden><img id="exit-entry-image" alt="Ảnh biển số xe lúc vào" hidden /><figcaption id="exit-entry-caption"></figcaption></figure><div>${uploadMarkup('exit')}</div></div></section>
         <section class="card details-card"><div class="card-heading"><h3>Đối chiếu vé</h3><span class="step-chip">02</span></div>
+          <div class="form-row"><label>Tra thẻ RFID<input id="exit-rfid" autocomplete="off" spellcheck="false" placeholder="Quét thẻ rồi nhấn Enter" /></label><button type="button" class="btn btn-soft" id="exit-rfid-find">Tra thẻ</button></div>
+          <p id="exit-rfid-status" class="ticket-search-status" role="status"></p>
+          <button type="button" class="btn btn-soft" id="exit-rfid-clear" hidden>Xóa thẻ vừa quét và tìm vé khác</button>
+          <fieldset id="exit-other-lookups" class="ticket-lookups">
           <div class="form-row ticket-search-tools"><label>Tìm biển số / mã vé<input id="exit-ticket-search" type="search" placeholder="Biển số / mã vé" autocomplete="off" maxlength="100" aria-describedby="exit-ticket-count" /></label><button type="button" class="btn btn-soft" id="exit-ticket-refresh">${icon('refresh')}Làm mới vé</button></div>
           <details class="workflow-alternatives"><summary>Tìm bằng mã QR</summary>${qrLookupMarkup()}</details>
           <div class="form-row vertical"><label>Vé trong bãi<select id="exit-ticket" aria-label="Chọn vé"><option value="">${items.length ? 'Ảnh sẽ tự tìm vé khớp biển số' : 'Chưa có vé đang trong bãi'}</option>${items.map((t) => `<option value="${esc(t.ticket_id)}">${esc(t.plate_entry)} · ${esc(t.ticket_id)}</option>`).join('')}</select></label>
           <p id="exit-ticket-count" class="ticket-search-status" role="status"></p>
           <div class="ticket-pages"><button type="button" class="text-btn" id="exit-ticket-prev" disabled>Vé trước</button><button type="button" class="text-btn" id="exit-ticket-next" disabled>Vé tiếp</button></div>
+          </div></fieldset>
+          ${
+            OFFLINE_DEMO && canWrite()
+              ? `<details class="workflow-alternatives"><summary>Báo mất thẻ RFID</summary>
+            <p class="field-help">Nhập biển xe ở ô Biển số bên dưới. Có thể lập hồ sơ khi chưa tìm thấy vé.</p>
+            <label>Làn tiếp nhận<select id="lost-lane"><option>R1</option><option>R2</option></select></label>
+            <label>Thông tin tiếp nhận giả lập<input id="lost-note" maxlength="500" placeholder="VD: Khách báo mất thẻ, còn ảnh vé" /></label>
+            <button type="button" class="btn btn-soft" id="lost-submit">Lập hồ sơ mất thẻ</button><p id="lost-status" role="status"></p></details>`
+              : ''
+          }
+          <div class="form-row vertical">
           <p id="exit-match-note" class="ticket-search-status" role="status"></p>
-          <label>Biển số <span class="optional">· tự điền, có thể sửa</span><input id="exit-plate" placeholder="Chọn ảnh để tự đọc biển số" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" /></label></div>
+          ${plateField('exit')}</div>
           <p class="field-help">Tự chọn khi chỉ có một vé khớp chính xác. Kiểm tra ảnh rồi xác nhận. <button type="button" class="text-btn" id="exit-review-link">Vé cần kiểm tra</button></p>
           <p class="workflow-error" id="exit-error" role="alert" hidden></p>
           <button class="btn btn-primary btn-block" id="exit-submit" ${canWrite() && items.length ? '' : 'disabled'}>${icon('exit')}Xác nhận xe ra</button>
@@ -695,12 +770,46 @@ const RENDER = {
         </section>
       </div><div id="exit-result" class="operation-result" role="status"></div>`;
     const ticketSearch = bindLiveTicketSearch({ ...active, items });
-    const upload = bindUpload('exit', { autoScan: true, onPlate: ticketSearch.matchPlate });
-    bindWorkflow('exit', upload, ticketSearch.clear);
+    const card = bindExitCard(ticketSearch);
+    const reportButton = $('#lost-submit');
+    if (reportButton) {
+      let previousRequest, requestId;
+      reportButton.addEventListener('click', () =>
+        runPending(reportButton, 'Đang lưu…', async () => {
+          const fields = new URLSearchParams({
+            plate: $('#exit-plate').value.trim(),
+            lane: $('#lost-lane').value,
+            note: $('#lost-note').value.trim(),
+            ticket_id: $('#exit-ticket').value,
+          });
+          if (!fields.get('plate') || !fields.get('note'))
+            throw new Error('Nhập biển số và thông tin tiếp nhận.');
+          if (previousRequest !== fields.toString()) {
+            previousRequest = fields.toString();
+            requestId = crypto.randomUUID();
+          }
+          fields.set('request_id', requestId);
+          const data = await api('/demo/lost-cards', { method: 'POST', body: fields });
+          if (version === state.viewVersion)
+            $('#lost-status').textContent =
+              'Đã ghi hồ sơ #' + data.case.id + '. Xem quyết định trong mục Cần kiểm tra.';
+        }),
+      );
+    }
+    const matchPlate = (plate, options) => {
+      if (!card.value() || card.matches($('#exit-ticket').value))
+        return ticketSearch.matchPlate(plate, options);
+    };
+    const upload = bindUpload('exit', { autoScan: true, onPlate: matchPlate });
+    bindWorkflow('exit', upload, () => {
+      card.clear();
+      ticketSearch.clear();
+    });
     $('#exit-plate').addEventListener('input', () =>
-      ticketSearch.matchPlate($('#exit-plate').value, { debounce: true }),
+      matchPlate($('#exit-plate').value, { debounce: true }),
     );
     bindQRLookup(async (ticket) => {
+      if (card.value()) return;
       if (ticket.status === 'IN_PARKING' && (await ticketSearch.choose(ticket.ticket_id))) {
         $('#exit-plate').focus();
       } else {
@@ -729,11 +838,24 @@ const RENDER = {
       }
       const tid = $('#exit-ticket').value,
         f = upload.getFile();
+      const uid = card.value();
+      if (uid && !card.matches(tid)) {
+        workflowError('exit', 'Tra lại thẻ RFID để chọn đúng lượt gửi.', $('#exit-rfid'));
+        return;
+      }
+      if (uid && !card.hasEntryPhoto()) {
+        workflowError(
+          'exit',
+          'Cần xem ảnh lúc vào để đối chiếu. Chờ tải ảnh hoặc tra lại thẻ.',
+          $('#exit-rfid'),
+        );
+        return;
+      }
       const submittedPlate = $('#exit-plate').value.trim();
       if (!submittedPlate) {
         workflowError(
           'exit',
-          'Kiểm tra biển số tự điền hoặc nhập tay trước khi xác nhận.',
+          'Đối chiếu ảnh và nhập biển số trước khi xác nhận.',
           $('#exit-plate'),
         );
         return;
@@ -748,6 +870,7 @@ const RENDER = {
       }
       const fd = new FormData();
       fd.append('ticket_id', tid);
+      if (uid) fd.append('rfid_uid', uid);
       fd.append('file', f);
       const cachedScan = upload.getScan();
       fd.append('ai_review_confirmed', 'true');
@@ -761,17 +884,26 @@ const RENDER = {
         if (version !== state.viewVersion) return;
         const r = data.result || {};
         const needsReview = r.status === 'NEEDS_REVIEW';
-        const heading = needsReview ? 'Chờ kiểm tra — chưa duyệt xe ra' : 'Đã ghi nhận xe ra';
+        const chargeable = r.status === 'EXIT_APPROVED' && r.fee_amount != null;
+        const heading = needsReview
+          ? 'Chờ kiểm tra — chưa duyệt xe ra'
+          : chargeable
+            ? `Đã đối chiếu · cần thu ${money(r.fee_amount)}`
+            : r.status === 'EXIT_APPROVED'
+              ? 'Đã đối chiếu · vé không áp dụng biểu phí, chờ xe qua'
+              : 'Đã ghi nhận xe ra';
         $('#exit-result').innerHTML =
-          `<div class="card result-card"><div><h3>${heading}</h3><span class="plate">${esc(r.plate_exit || '—')}</span> ${matchBadge(r.match_result)} ${statusBadge(r.status)}${needsReview ? '<p>Đối chiếu ảnh và xử lý vé trong mục Cần kiểm tra.</p><button class="btn btn-soft" id="exit-open-review">Kiểm tra vé ngay</button>' : ''}<div class="row-actions">${ticketAction(tid, 'Xem vé / thu phí')}</div></div></div>`;
+          `<div class="card result-card"><div><h3>${heading}</h3><span class="plate">${esc(r.plate_exit || '—')}</span> ${matchBadge(r.match_result)} <span id="exit-result-status">${statusBadge(r.status)}</span>${needsReview ? '<p>Đối chiếu ảnh và xử lý vé trong mục Cần kiểm tra.</p><button class="btn btn-soft" id="exit-open-review">Kiểm tra vé ngay</button>' : ''}<div class="row-actions">${ticketAction(tid, chargeable ? 'Thu tiền' : 'Xem vé')}</div></div></div>`;
         if (needsReview) $('#exit-open-review').addEventListener('click', () => showView('review'));
         toast(heading, needsReview ? 'warning' : 'success');
         const sameDraft =
           upload.getFile() === f &&
           $('#exit-plate').value.trim() === submittedPlate &&
+          card.value() === uid &&
           $('#exit-ticket').value === tid;
         if (sameDraft) upload.reset();
         if (sameDraft) {
+          card.clear();
           $('#exit-ticket').value = '';
           $('#exit-plate').value = '';
           $('#exit-ticket-search').value = '';
@@ -780,16 +912,19 @@ const RENDER = {
         }
         if (r.status && r.status !== 'IN_PARKING') ticketSearch.remove(tid);
         btn.dataset.keepDisabled = String(!canWrite() || ticketSearch.remaining() === 0);
-        if (sameDraft) $(needsReview ? '#exit-open-review' : '#exit-drop').focus();
+        if (sameDraft)
+          $(needsReview ? '#exit-open-review' : '#exit-result [data-ticket-pass]').focus();
       });
     });
   },
 
   async review() {
     const version = state.viewVersion;
-    const logs = await api(
-      '/logs?status=NEEDS_REVIEW&limit=' + REVIEW_PAGE_SIZE + '&offset=' + reviewOffset,
-    );
+    const [logs, cases, corrections] = await Promise.all([
+      api('/logs?status=NEEDS_REVIEW&limit=' + REVIEW_PAGE_SIZE + '&offset=' + reviewOffset),
+      OFFLINE_DEMO && canWrite() ? api('/demo/lost-cards') : { items: [] },
+      OFFLINE_DEMO && canWrite() ? api('/demo/corrections') : { items: [] },
+    ]);
     if (state.view !== 'review' || state.viewVersion !== version) return;
     const items = logs.items || [];
     const total = logs.total ?? items.length;
@@ -799,6 +934,8 @@ const RENDER = {
     }
     updateReviewCount(logs.total ?? items.length);
     $('#view-content').innerHTML =
+      (corrections.items?.length ? correctionQueue(corrections.items) : '') +
+      lostCasesMarkup(cases.items) +
       `<section class="card"><div class="card-heading"><h3>Vé cần kiểm tra</h3><span class="count-chip">${items.length} / ${total} vé</span></div><p class="field-help">Mở ảnh để đối chiếu trước khi duyệt. Tất cả vé đang chờ đều có thể tra cứu qua các trang.</p></section>` +
       (items.length
         ? `
@@ -819,10 +956,14 @@ const RENDER = {
           <details class="review-evidence" data-review-photos="${esc(r.ticket_id)}"><summary>Xem ảnh vào / ra để đối chiếu</summary><div class="review-photo-grid">${['entry', 'exit'].map((side) => `<figure><img data-review-image="${side}" alt="Ảnh ${side === 'entry' ? 'xe vào' : 'xe ra'}" hidden /><figcaption>${side === 'entry' ? 'Ảnh xe vào' : 'Ảnh xe ra'}<span data-image-status="${side}"> · Mở để tải ảnh</span></figcaption></figure>`).join('')}</div></details>
           ${
             canWrite()
-              ? `<div class="row-actions" style="margin-top:18px">
+              ? `<label>Căn cứ đối chiếu khi duyệt<input data-review-note autocomplete="off" placeholder="Ghi điều đã kiểm tra trên ảnh hoặc tại làn" /></label><div class="row-actions" style="margin-top:18px">
             <button class="btn btn-success btn-sm" data-action="APPROVE_EXIT">Duyệt ra</button>
             <button class="btn btn-primary btn-sm" data-action="MARK_MATCH">Đánh dấu khớp</button>
-            <button class="btn btn-warning btn-sm" data-action="REJECT_EXIT">Từ chối</button>
+            ${
+              r.match_result === 'RESOLVED_REJECTED'
+                ? '<button class="btn btn-soft" data-action="RECHECK_EXIT">Cho đối chiếu lại tại làn</button>'
+                : '<button class="btn btn-warning btn-sm" data-action="REJECT_EXIT">Từ chối lần ra này</button>'
+            }
             ${state.user.role === 'admin' ? '<button class="btn btn-danger btn-sm" data-action="CANCEL">Hủy vé</button>' : ''}
           </div>`
               : ''
@@ -830,7 +971,7 @@ const RENDER = {
         </div>`,
         )
         .join('')}</div>`
-        : `<div class="card">${emptyState('check', 'Không có vé cần kiểm tra', 'Các vé cần đối chiếu sẽ xuất hiện tại đây.')}</div>`) +
+        : `<div class="card">${emptyState('check', cases.items?.length ? 'Không có vé chờ đối chiếu biển số' : 'Không có vé cần kiểm tra', 'Các vé cần đối chiếu sẽ xuất hiện tại đây.')}</div>`) +
       `<div class="log-pagination"><button class="btn btn-soft" id="review-prev" type="button" ${reviewOffset === 0 ? 'disabled' : ''}>Trang trước</button><span role="status">Trang ${Math.floor(reviewOffset / REVIEW_PAGE_SIZE) + 1} / ${Math.max(1, Math.ceil(total / REVIEW_PAGE_SIZE))}</span><button class="btn btn-soft" id="review-next" type="button" ${reviewOffset + REVIEW_PAGE_SIZE >= total ? 'disabled' : ''}>Trang sau</button></div>`;
     $('#review-prev').addEventListener('click', () => {
       reviewOffset = Math.max(0, reviewOffset - REVIEW_PAGE_SIZE);
@@ -841,16 +982,39 @@ const RENDER = {
       return showView('review');
     });
 
+    if (corrections.items?.length) {
+      const dialog = $('#ticket-dialog');
+      const refresh = () => {
+        if (state.view === 'review' && state.viewVersion === version) showView('review');
+      };
+      dialog.addEventListener('close', refresh);
+      previewCleanups.push(() => dialog.removeEventListener('close', refresh));
+    }
+    bindLostDecisions();
     bindReviewEvidence();
     document.querySelectorAll('[data-action]').forEach((btn) =>
       btn.addEventListener('click', async () => {
-        const ticket = btn.closest('[data-ticket]').dataset.ticket;
+        const row = btn.closest('[data-ticket]');
+        const ticket = row.dataset.ticket;
         const action = btn.dataset.action;
         if (!canWrite()) return;
         let reason = '';
         if (action === 'CANCEL') {
           reason = prompt('Lý do hủy vé:')?.trim() || '';
           if (!reason) return;
+        } else {
+          const field = row.querySelector('[data-review-note]');
+          reason = field.value.trim();
+          if (action !== 'REJECT_EXIT' && !reason) {
+            toast(
+              action === 'RECHECK_EXIT'
+                ? 'Ghi lý do cần đối chiếu lại tại làn.'
+                : 'Nhập căn cứ đối chiếu trước khi duyệt xe ra.',
+              'error',
+            );
+            field.focus();
+            return;
+          }
         }
         await runPending(btn, 'Đang xử lý…', async () => {
           if (action === 'CANCEL') {
@@ -861,8 +1025,13 @@ const RENDER = {
           } else {
             await api(`/tickets/${encodeURIComponent(ticket)}/resolve`, {
               method: 'POST',
-              body: new URLSearchParams({ resolution: action, note: '' }),
+              body: new URLSearchParams({ resolution: action, note: reason }),
             });
+          }
+          if (action === 'RECHECK_EXIT') {
+            toast('Đã lưu lần bị từ chối. Chụp ảnh mới và đối chiếu lại tại làn.');
+            if (state.view === 'review') await showView('exit');
+            return;
           }
           toast('Đã xử lý');
           if (state.view === 'review') await showView('review');
@@ -889,6 +1058,7 @@ const RENDER = {
               <option value="">Tất cả</option>
               <option value="IN_PARKING">Đang trong bãi</option>
               <option value="NEEDS_REVIEW">Cần kiểm tra</option>
+              <option value="EXIT_APPROVED">Đã duyệt · chờ xe qua</option>
               <option value="COMPLETED">Đã hoàn tất</option>
               <option value="CANCELLED">Đã hủy</option>
             </select>
@@ -1116,6 +1286,175 @@ const RENDER = {
   },
 };
 
+function lostCasesMarkup(items) {
+  if (!items?.length) return '';
+  return `<section class="card"><h3>Hồ sơ mất thẻ RFID</h3>${items
+    .map(
+      (c) =>
+        `<details class="review-evidence" data-case="${c.id}"><summary>#${c.id} · ${esc(c.plate)} · ${{ OPEN: 'Chờ xác minh', APPROVED: 'Đã cấp thẻ thay thế', REJECTED: 'Đã từ chối' }[c.status]}</summary>
+      <p>${esc(c.lane)} · ${esc(c.opened_by)} · ${formatTime(c.opened_at)} · ${esc(c.intake_note)}</p>
+      <p>${c.ticket_id ? ticketAction(c.ticket_id, 'Xem vé và đối chiếu') : 'Chưa xác định vé'}</p>
+      ${
+        c.status !== 'OPEN'
+          ? `<p>${esc(c.decided_by)} · ${formatTime(c.decided_at)} · ${esc(c.decision_note)}</p>`
+          : state.user?.role === 'admin'
+            ? `<label>Mã vé đã xác minh<input data-case-ticket value="${esc(c.ticket_id || '')}" /></label>
+      <label>Căn cứ quyết định<input data-case-note maxlength="500" /></label>
+      <label>Mã thẻ thay thế giả lập<input data-case-card autocomplete="off" /></label>
+      <button class="btn btn-primary" data-decision="APPROVED">Khóa thẻ cũ và cấp thẻ thay thế</button>
+      <button class="btn btn-soft" data-decision="REJECTED">Từ chối hồ sơ</button>`
+            : '<p>Chờ quản trị viên demo xác minh.</p>'
+      }
+      </details>`,
+    )
+    .join('')}</section>`;
+}
+
+function bindLostDecisions() {
+  document.querySelectorAll('[data-decision]').forEach((button) => {
+    button.addEventListener('click', () =>
+      runPending(button, 'Đang ghi…', async () => {
+        const row = button.closest('[data-case]');
+        const decision = button.dataset.decision;
+        const note = row.querySelector('[data-case-note]').value.trim();
+        const ticket = row.querySelector('[data-case-ticket]').value.trim();
+        const card = row.querySelector('[data-case-card]').value.trim();
+        if (!note || (decision === 'APPROVED' && (!ticket || !card)))
+          throw new Error('Ghi căn cứ. Để cấp lại thẻ, nhập mã vé và thẻ thay thế.');
+        await api('/demo/lost-cards/' + row.dataset.case + '/decision', {
+          method: 'POST',
+          body: new URLSearchParams({ decision, note, ticket_id: ticket, replacement: card }),
+        });
+        toast(
+          decision === 'APPROVED'
+            ? 'Đã cấp thẻ thay thế trên vé cũ. Quét thẻ tại Xe ra.'
+            : 'Đã từ chối hồ sơ.',
+        );
+        if (state.view === 'review') await showView('review');
+      }),
+    );
+  });
+}
+
+function bindExitCard(search) {
+  const input = $('#exit-rfid'),
+    status = $('#exit-rfid-status');
+  const photo = $('#exit-entry-photo'),
+    image = $('#exit-entry-image'),
+    caption = $('#exit-entry-caption');
+  let generation = 0,
+    selected = null,
+    controller,
+    photoUrl;
+  const value = () => input.value.trim().toUpperCase();
+  function invalidate() {
+    generation++;
+    selected = null;
+    controller?.abort();
+    image.hidden = true;
+    photo.hidden = true;
+    $('#exit-photo-pair').classList.remove('review-photo-grid');
+    if (photoUrl) URL.revokeObjectURL(photoUrl);
+    photoUrl = null;
+  }
+  function edited() {
+    invalidate();
+    workflowDrafts.exit.uid = input.value;
+    $('#exit-other-lookups').disabled = !!value();
+    $('#exit-rfid-clear').hidden = !value();
+    status.textContent = value() ? 'Nhấn Enter hoặc Tra thẻ để tìm lượt gửi.' : '';
+    search.unselect();
+  }
+  async function lookup() {
+    edited();
+    const uid = value(),
+      version = generation;
+    if (!/^[0-9A-F]{1,64}$/.test(uid)) {
+      status.textContent = 'Mã thẻ không hợp lệ. Quét lại thẻ RFID.';
+      return;
+    }
+    if (document.activeElement === input) input.select();
+    controller = new AbortController();
+    const { signal } = controller;
+    const current = () => generation === version && value() === uid;
+    status.textContent = 'Đang tra thẻ RFID…';
+    try {
+      const { ticket } = await api('/tickets/lookup-rfid', {
+        method: 'POST',
+        body: new URLSearchParams({ rfid_uid: uid }),
+        signal,
+      });
+      if (!current()) return;
+      if (ticket.status === 'EXIT_APPROVED') {
+        status.textContent = 'Lượt đã được duyệt. Mở vé để kiểm tra phí và xác nhận xe đã ra.';
+        await openTicketPass(ticket.ticket_id);
+        return;
+      }
+      if (ticket.status !== 'IN_PARKING') {
+        status.textContent = 'Vé ' + ticket.ticket_id + ' đang chờ xử lý trong mục Cần kiểm tra.';
+        return;
+      }
+      search.chooseCard(ticket);
+      selected = { uid, id: ticket.ticket_id };
+      search.matchPlate($('#exit-plate').value);
+      status.textContent = 'Đã chọn vé ' + ticket.ticket_id + ' · ' + ticket.plate_entry;
+      photo.hidden = false;
+      $('#exit-photo-pair').classList.add('review-photo-grid');
+      caption.textContent = 'Đang tải ảnh xe vào…';
+      const token = state.token;
+      const response = await fetch(
+        '/tickets/' + encodeURIComponent(ticket.ticket_id) + '/images/entry',
+        {
+          headers: { Authorization: 'Bearer ' + token },
+          signal,
+        },
+      );
+      if (!current()) return;
+      if (response.status === 401 && token === state.token) requestReauthentication();
+      if (!response.ok) throw new Error('Chưa tải được ảnh lúc vào. Tra lại thẻ để thử lại.');
+      const blob = await response.blob();
+      if (!current()) return;
+      photoUrl = URL.createObjectURL(blob);
+      image.src = photoUrl;
+      image.hidden = false;
+      caption.textContent = 'Ảnh xe vào · ' + ticket.plate_entry;
+    } catch (error) {
+      if (current() && error.name !== 'AbortError') {
+        if (selected) caption.textContent = error.message;
+        else status.textContent = error.message;
+      }
+    }
+  }
+  input.addEventListener('input', edited);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) return lookup();
+    }
+  });
+  $('#exit-rfid-find').addEventListener('click', lookup);
+  $('#exit-rfid-clear').addEventListener('click', () => {
+    input.value = '';
+    edited();
+    $('#exit-error').hidden = true;
+    search.matchPlate($('#exit-plate').value);
+    $('#exit-ticket-search').focus();
+  });
+  previewCleanups.push(invalidate);
+  input.value = workflowDrafts.exit.uid || '';
+  if (value()) edited();
+  return {
+    value,
+    hasEntryPhoto: () => !!photoUrl,
+    matches: (id) => !!selected && selected.id === id && selected.uid === value(),
+    clear: () => {
+      input.value = '';
+      edited();
+    },
+  };
+}
+
 function bindReviewEvidence() {
   document.querySelectorAll('[data-review-photos]').forEach((details) => {
     let disposed = false,
@@ -1297,6 +1636,11 @@ function initWinterEffects() {
     }),
   );
 }
+function plateField(prefix) {
+  const hint = OFFLINE_DEMO ? 'nhập tay theo ảnh' : 'tự điền, có thể sửa';
+  const placeholder = OFFLINE_DEMO ? 'Nhập biển số trên ảnh' : 'Chọn ảnh để tự đọc biển số';
+  return `<label>Biển số <span class="optional">· ${hint}</span><input id="${prefix}-plate" placeholder="${placeholder}" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="24" /></label>`;
+}
 function bindUpload(prefix, options = {}) {
   const drop = $(`#${prefix}-drop`),
     input = $(`#${prefix}-file`);
@@ -1312,7 +1656,7 @@ function bindUpload(prefix, options = {}) {
     scanData = null,
     scanning = false;
   const restoredScan = workflowDrafts[prefix].scanData;
-  const automatic = options.autoScan === true;
+  const automatic = options.autoScan === true && !OFFLINE_DEMO;
   $(`#${prefix}-plate`).value = workflowDrafts[prefix].plate;
   const scanLabel = `${icon('search')}${automatic ? 'Quét lại' : 'Quét biển số'}`;
   const resetScan = () => {
@@ -1378,7 +1722,7 @@ function bindUpload(prefix, options = {}) {
     meta.hidden = false;
     drop.hidden = true;
     resetScan();
-    scanButton.hidden = false;
+    scanButton.hidden = OFFLINE_DEMO;
     if (restoring && restoredScan?.file === file && Date.now() - restoredScan.at < 540000) {
       scanData = restoredScan;
       workflowDrafts[prefix].scanData = restoredScan;
@@ -1392,7 +1736,7 @@ function bindUpload(prefix, options = {}) {
     drop.hidden = active || !!selectedFile;
     preview.hidden = active;
     meta.hidden = active || !selectedFile;
-    scanButton.hidden = active || !selectedFile;
+    scanButton.hidden = OFFLINE_DEMO || active || !selectedFile;
   });
   cameraClosers.add(camera.close);
   function displayScan(ocr, apply, startedPlate) {
@@ -1549,9 +1893,11 @@ function bindWorkflow(prefix, upload, resetSelection = () => {}) {
   const draft = workflowDrafts[prefix],
     plate = $(`#${prefix}-plate`);
   plate.value = draft.plate;
+  if (prefix === 'entry') $('#entry-rfid').value = draft.uid || '';
   if (prefix === 'entry') $('#entry-vehicle-type').value = draft.vehicle_type || 'motorcycle';
   const remember = () => {
     draft.plate = plate.value;
+    if (prefix === 'entry') draft.uid = $('#entry-rfid').value;
     if (prefix === 'entry') draft.vehicle_type = $('#entry-vehicle-type').value || 'motorcycle';
     if (prefix === 'exit') {
       draft.ticket = $('#exit-ticket').value;
@@ -1569,6 +1915,10 @@ function bindWorkflow(prefix, upload, resetSelection = () => {}) {
     upload.reset();
     plate.value = '';
     draft.plate = '';
+    if (prefix === 'entry') {
+      $('#entry-rfid').value = '';
+      draft.uid = '';
+    }
     $(`#${prefix}-result`).innerHTML = '';
     $(`#${prefix}-error`).hidden = true;
     resetSelection();
@@ -1716,6 +2066,18 @@ function bindLiveTicketSearch(page) {
   return {
     isPending: () => pending,
     remaining: () => total,
+    unselect: () => {
+      invalidate();
+      local.clear();
+      controls();
+    },
+    chooseCard: (ticket) => {
+      invalidate();
+      local.include(ticket);
+      total = Math.max(total, local.remaining());
+      local.choose(ticket.ticket_id);
+      controls();
+    },
     remove: (id) => {
       local.remove(id);
       total = Math.max(0, total - 1);
@@ -1815,6 +2177,9 @@ function bindTicketSearch(initialItems) {
   const actions = {
     search,
     has: (id) => items.some((item) => item.ticket_id === id),
+    include: (ticket) => {
+      if (!items.some((item) => item.ticket_id === ticket.ticket_id)) items = [ticket, ...items];
+    },
     replace: (records) => {
       items = records;
       render();

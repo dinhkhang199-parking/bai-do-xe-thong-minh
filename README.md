@@ -14,6 +14,8 @@ py -3.14 -m venv .venv
 
 Lock gồm cả dependency test/local OCR. Nếu chỉ dùng web và vision đã cấu hình, có thể cài `requirements_web.txt`; đó không phải bộ cài đầy đủ của regression. Không cần Node cho runtime SPA, chỉ cần khi kiểm thử JavaScript.
 
+Để một thành viên tự trình bày luồng xe vào, thu tiền và trả chỗ, dùng [kịch bản 5 phút và hai ảnh mẫu](docs/DEFENSE_GUIDE.md#demo-5-phút-cho-người-trực-làn).
+
 ## Hai cách mở app
 
 | Mục đích | Lệnh | Dữ liệu và kết nối |
@@ -52,6 +54,8 @@ Vision chọn bằng `ITS_OPENAI_VISION_MODEL`, `ITS_OPENAI_BASE_URL`, `ITS_OPEN
 3. Operator/admin xử lý review; admin hủy có lý do. Viewer chỉ xem.
 4. Biểu phí chỉ bắt đầu dùng sau khi admin xác nhận bật; mỗi vé giữ snapshot riêng. Vé đủ điều kiện mới được thu, receipt idempotent.
 5. QR/order được lưu trên server; MB mất phiên không được tự báo đã thu. Đối soát đọc tiền vào, không có chức năng chuyển tiền.
+
+**Dùng thẻ RFID USB ở làn.** Quản trị viên bật biểu phí của loại xe trước khi cấp thẻ. Ở màn hình **Xe vào**, đặt con trỏ trong ô **Thẻ RFID**, quét thẻ rồi xác nhận biển và ảnh. Ở màn hình **Xe ra**, quét vào ô **Tra thẻ RFID**, nhấn Enter hoặc bấm **Tra thẻ**. Đối chiếu ảnh lúc vào với ảnh xe ra. Nếu vé cần kiểm tra, người duyệt ghi căn cứ trước khi chấp thuận. Hệ thống chốt phí ở thời điểm duyệt. Sau khi thu tiền và xe đã qua cổng, mở vé và bấm **Xác nhận xe đã ra** để trả thẻ về trạng thái có thể cấp lại. Ô quét nhận chuỗi số hoặc hex liền nhau và giữ số 0 đầu. Cần thử đầu đọc 13,56 MHz của nhóm tại máy vận hành để xác nhận định dạng mã và phím kết thúc.
 
 Ảnh JPG/PNG/WEBP tối đa 10 MB, validate nội dung và giới hạn pixel. Token quét gắn ảnh/người dùng. Nhiều biển, bất đồng engine, kết quả không đủ chắc chắn cần người kiểm tra; không đổi B/8 hoặc O/0 khi đối chiếu định danh.
 
@@ -104,6 +108,7 @@ Các CSV `*_prefilled.csv` cũ là gợi ý cần review, không tự được x
 ## Hồ sơ nộp và bảo vệ
 
 - [Kiến trúc, trạng thái, sequence và quan hệ dữ liệu](ARCHITECTURE.md)
+- [Phân tích FR01–FR03 với sáu sơ đồ BPMN As-Is và To-Be](docs/ITS_APPLICATION_REQUIREMENTS.md#functional-requirements)
 - [Ma trận yêu cầu → code → test](docs/REQUIREMENTS_TRACEABILITY.md)
 - [Cài lại, CI và ý nghĩa coverage](docs/TESTING_AND_REPRODUCIBILITY.md)
 - [Protocol thực nghiệm OCR](docs/FIELD_BENCHMARK_PROTOCOL.md)

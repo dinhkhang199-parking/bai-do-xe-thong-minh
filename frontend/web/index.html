@@ -13,6 +13,7 @@
       }
     </script>
     <title>Bãi đỗ xe thông minh</title>
+    <link rel="icon" href="/static/assets/pixel-car-still.svg" type="image/svg+xml" />
     <meta name="description" content="Quản lý xe vào ra và đối chiếu biển số tại bãi đỗ." />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link
@@ -27,11 +28,11 @@
     <link rel="stylesheet" href="/static/halloween-spider.css?v=spider-4" />
     <link rel="stylesheet" href="/static/camera.css?v=camera-1" />
     <link rel="stylesheet" href="/static/session.css?v=fullstack-20261103" />
-    <link rel="stylesheet" href="/static/refinements.css?v=brand-20261104" />
+    <link rel="stylesheet" href="/static/refinements.css?v=rfid-20261119" />
     <link rel="stylesheet" href="/static/parking-3d.css?v=9" />
     <link rel="stylesheet" href="/static/hallmark.css?v=1" />
     <link rel="stylesheet" href="/static/haunted-login.css?v=2" />
-    <link rel="stylesheet" href="/static/billing.css?v=roles-20261102" />
+    <link rel="stylesheet" href="/static/billing.css?v=lane-20261121" />
     <link rel="stylesheet" href="/static/runtime-notice.css?v=academic-1" />
   </head>
   <body>
@@ -388,6 +389,10 @@
             <span class="nav-icon" data-icon="logs" aria-hidden="true"></span
             ><span>Thanh toán</span>
           </button>
+          <button class="nav-item" data-view="shifts" hidden>
+            <span class="nav-icon" data-icon="users" aria-hidden="true"></span
+            ><span>Bàn giao ca</span>
+          </button>
           <button class="nav-item" data-view="review">
             <span class="nav-icon" data-icon="review" aria-hidden="true"></span
             ><span>Cần kiểm tra</span><b class="nav-badge" id="review-badge" hidden>0</b>
@@ -580,10 +585,12 @@
 
     <script src="/static/camera.js?v=camera-2"></script>
     <script src="/static/vendor/jsQR-1.4.0.js"></script>
-    <script src="/static/mb-ui.js?v=mb-speed-20261102"></script>
+    <script src="/static/mb-ui.js?v=lane-20261121"></script>
     <script src="/static/auto-quick-ui.js?v=mb-speed-20261102"></script>
-    <script src="/static/billing-ui.js?v=brand-20261104"></script>
-    <script src="/static/app.js?v=fullstack-20261103"></script>
+    <script src="/static/corrections-ui.js?v=corrections-1"></script>
+    <script src="/static/billing-ui.js?v=corrections-1"></script>
+    <script src="/static/shift-ui.js?v=corrections-1"></script>
+    <script src="/static/app.js?v=corrections-1"></script>
     <script src="/static/halloween-spider.js?v=spider-4"></script>
     <script type="module" src="/static/parking-3d.js?v=10"></script>
   </body>

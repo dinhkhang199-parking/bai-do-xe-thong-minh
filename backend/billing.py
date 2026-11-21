@@ -97,7 +97,7 @@ def transaction(db_path=None):
         conn.close()
 
 
-def register_ticket(conn, ticket_id, vehicle_type, created_at):
+def register_ticket(conn, ticket_id, vehicle_type, created_at, *, require_tariff=False):
     if vehicle_type not in VEHICLE_TYPES:
         raise BillingError("Loại xe không hợp lệ.", 400)
     row = conn.execute(
@@ -107,6 +107,8 @@ def register_ticket(conn, ticket_id, vehicle_type, created_at):
     policy = None
     if row and row[0]:
         policy = {**json.loads(row[2]), "revision": row[1], "vehicle_type": vehicle_type}
+    elif require_tariff:
+        raise BillingError("Cần bật biểu phí cho loại xe này trước khi cấp vé RFID.")
     conn.execute(
         "INSERT INTO ticket_billing VALUES (?,?,?,?,?)",
         (
@@ -253,6 +255,7 @@ def calculate_fee(entry_time, end_time, policy):
 def _ticket(conn, ticket_id):
     row = conn.execute(
         """SELECT p.ticket_id,p.plate_entry,p.plate_exit,p.entry_time,p.exit_time,p.status,
+        p.fee_cutoff_at,p.departed_at,p.rfid_uid IS NOT NULL AS uses_rfid,
         b.qr_token,b.vehicle_type,b.policy_json
         FROM parking_logs p LEFT JOIN ticket_billing b ON b.ticket_id=p.ticket_id WHERE p.ticket_id=?""",
         (ticket_id,),
@@ -274,6 +277,8 @@ _PAYMENT_NOT_LOADED = object()
 
 
 def _finance(conn, ticket, payment=_PAYMENT_NOT_LOADED):
+    from backend import demo_corrections, demo_operations
+
     if payment is _PAYMENT_NOT_LOADED:
         payment = conn.execute(
             "SELECT * FROM parking_payments WHERE ticket_id=?", (ticket["ticket_id"],)
@@ -281,6 +286,20 @@ def _finance(conn, ticket, payment=_PAYMENT_NOT_LOADED):
     if payment:
         receipt = dict(payment)
         receipt.pop("policy_json", None)
+        if (
+            demo_operations.enabled()
+            and conn.execute(
+                "SELECT 1 FROM demo_corrections WHERE ticket_id=? AND source_key=? AND kind='refund_cash' AND status='DONE'",
+                (ticket["ticket_id"], receipt["receipt_id"]),
+            ).fetchone()
+        ):
+            return {
+                "state": "refunded",
+                "payable": False,
+                "amount": 0,
+                "receipt": receipt,
+                "message": "Đã hoàn toàn bộ tiền mặt. Số tiền thực thu còn lại là 0đ.",
+            }
         return {"state": "paid", "payable": False, "amount": receipt["amount"], "receipt": receipt}
     if ticket["status"] == "CANCELLED":
         return {
@@ -297,14 +316,20 @@ def _finance(conn, ticket, payment=_PAYMENT_NOT_LOADED):
             "message": "Vé này không có biểu phí đã kích hoạt lúc xe vào; không tính phí tự động.",
         }
     policy = json.loads(ticket["policy_json"])
-    if ticket["status"] == "COMPLETED" and not ticket["exit_time"]:
+    payable = ticket["status"] in {"COMPLETED", "EXIT_APPROVED"}
+    if payable and not (ticket["fee_cutoff_at"] or ticket["exit_time"]):
         raise BillingError("Vé đã hoàn tất nhưng thiếu giờ ra; cần kiểm tra trước khi thu tiền.")
-    end = ticket["exit_time"] or now().isoformat()
+    end = (ticket["fee_cutoff_at"] or ticket["exit_time"]) if payable else now().isoformat()
     result = calculate_fee(ticket["entry_time"], end, policy)
-    payable = ticket["status"] == "COMPLETED"
+    generation = {}
+    if demo_operations.enabled():
+        version = demo_corrections.revision(conn, ticket["ticket_id"])
+        if version:
+            generation["correction"] = version
     digest = hashlib.sha256(
         json.dumps(
-            {"ticket": ticket["ticket_id"], "policy": policy, **result}, sort_keys=True
+            {"ticket": ticket["ticket_id"], "policy": policy, **result, **generation},
+            sort_keys=True,
         ).encode()
     ).hexdigest()
     return {
@@ -327,14 +352,21 @@ def get_finance(ticket_id, db_path=None):
 def payment_overview(query="", payment_state="", limit=50, offset=0, db_path=None):
     """Read-only payment list; configuration status never exposes bank account data."""
     if (
-        payment_state not in {"", "paid", "unpaid", "unconfigured"}
+        payment_state not in {"", "paid", "unpaid", "unconfigured", "refunded"}
         or not 1 <= limit <= 100
         or offset < 0
     ):
         raise BillingError("Bộ lọc thanh toán không hợp lệ.", 400)
     state_sql = "CASE WHEN r.ticket_id IS NOT NULL THEN 'paid' WHEN b.policy_json IS NOT NULL THEN 'unpaid' ELSE 'unconfigured' END"
     join_sql = "FROM parking_logs p LEFT JOIN ticket_billing b ON p.ticket_id=b.ticket_id LEFT JOIN parking_payments r ON p.ticket_id=r.ticket_id"
-    where = ["p.status='COMPLETED'"]
+    from backend import demo_operations
+
+    if demo_operations.enabled():
+        join_sql += " LEFT JOIN demo_corrections c ON c.ticket_id=p.ticket_id AND c.source_key=r.receipt_id AND c.kind='refund_cash' AND c.status='DONE'"
+        state_sql = state_sql.replace(
+            "CASE WHEN", "CASE WHEN c.id IS NOT NULL THEN 'refunded' WHEN", 1
+        )
+    where = ["p.status IN ('COMPLETED','EXIT_APPROVED')"]
     params = []
     if query.strip():
         where.append(
@@ -350,7 +382,7 @@ def payment_overview(query="", payment_state="", limit=50, offset=0, db_path=Non
         conn.execute("BEGIN")
         total = conn.execute("SELECT count(*) " + join_sql + condition, params).fetchone()[0]
         rows = conn.execute(
-            """SELECT p.ticket_id,p.plate_entry,p.entry_time,p.exit_time,p.status,
+            """SELECT p.ticket_id,p.plate_entry,p.entry_time,p.exit_time,p.status,p.fee_cutoff_at,
             b.vehicle_type,b.policy_json,r.receipt_id,r.method,r.paid_at,r.amount AS paid_amount,"""
             + state_sql
             + " AS payment_state "
@@ -364,8 +396,13 @@ def payment_overview(query="", payment_state="", limit=50, offset=0, db_path=Non
             ticket = dict(row)
             try:
                 finance = (
-                    {"state": "paid", "amount": ticket["paid_amount"]}
-                    if ticket["payment_state"] == "paid"
+                    {
+                        "state": ticket["payment_state"],
+                        "amount": 0
+                        if ticket["payment_state"] == "refunded"
+                        else ticket["paid_amount"],
+                    }
+                    if ticket["payment_state"] in {"paid", "refunded"}
                     else _finance(conn, ticket, None)
                 )
                 state = finance["state"]
@@ -382,6 +419,8 @@ def payment_overview(query="", payment_state="", limit=50, offset=0, db_path=Non
                         "ticket_id",
                         "plate_entry",
                         "exit_time",
+                        "fee_cutoff_at",
+                        "status",
                         "vehicle_type",
                         "receipt_id",
                         "method",
@@ -415,8 +454,17 @@ def payment_overview(query="", payment_state="", limit=50, offset=0, db_path=Non
 def ticket_pass(ticket_id, db_path=None):
     import qrcode
 
+    from backend import demo_corrections, demo_operations
+
     with transaction(db_path) as conn:
         ticket = _ticket(conn, ticket_id)
+        if demo_operations.enabled():
+            ticket["corrections"] = demo_corrections.ticket_context(conn, ticket_id)
+            ticket["shifts"] = dict(
+                conn.execute(
+                    "SELECT kind,shift_id FROM demo_shift_events WHERE ticket_id=?", (ticket_id,)
+                )
+            )
         finance = _finance(conn, ticket)
         automatic_mb = bool(
             conn.execute("SELECT enabled FROM mb_settings WHERE id=1").fetchone()[0]
@@ -517,8 +565,16 @@ def record_payment(ticket_id, amount, quote_id, method, received_amount, actor, 
         raise BillingError("Thông tin thu tiền không hợp lệ.", 400)
     with transaction(db_path) as conn:
         ticket = _ticket(conn, ticket_id)
+        from backend import demo_corrections, demo_operations, demo_shifts
+
+        if demo_operations.enabled():
+            demo_corrections.assert_no_pending(conn, ticket_id)
+            demo_operations.check_case_hold(conn, ticket_id)
         quote = _finance(conn, ticket)
         if quote["state"] == "paid":
+            if demo_operations.enabled() and demo_corrections.revision(conn, ticket_id):
+                if _finance(conn, ticket, None).get("quote_id") != quote_id:
+                    raise BillingError("Vé đã thay đổi. Tải lại để tra đúng phiếu thu.")
             return {"receipt": quote["receipt"], "already_paid": True}
         if not quote["payable"]:
             raise BillingError(
@@ -531,6 +587,8 @@ def record_payment(ticket_id, amount, quote_id, method, received_amount, actor, 
             raise BillingError(
                 "Tiền khách đưa phải đủ số tiền cần thu và không vượt 1 tỷ đồng.", 400
             )
+        if demo_operations.enabled():
+            demo_shifts.record_event(conn, ticket_id, "payment", actor)
         receipt = _save_receipt(conn, ticket_id, quote, method, received, actor)
         conn.execute(
             "UPDATE mb_orders SET status='cancelled' WHERE ticket_id=? AND status='pending'",

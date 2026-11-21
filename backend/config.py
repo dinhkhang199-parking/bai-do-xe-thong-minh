@@ -41,7 +41,7 @@ def _ensure_dir(path: Path) -> Path:
 
 
 APP_TITLE = os.getenv("ITS_APP_TITLE", "Bãi đỗ xe thông minh")
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 BASE_DIR = _ensure_dir(Path(os.getenv("ITS_BASE_DIR", str(Path.home() / "plate_demo_data"))))
 DB_PATH = BASE_DIR / os.getenv("ITS_DB_NAME", "parking_system.db")

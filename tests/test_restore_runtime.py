@@ -1,4 +1,6 @@
+import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -57,3 +59,35 @@ def test_validate_backup_archive_rejects_missing_manifest(tmp_path):
 
     with pytest.raises(ValueError, match="manifest.json"):
         validate_backup_archive(bad_zip)
+
+
+def test_restore_to_new_directory_relocates_only_archived_ticket_images(tmp_path):
+    source = tmp_path / "source"
+    uploads = source / "uploads"
+    (uploads / "lane").mkdir(parents=True)
+    photo = uploads / "lane/plate.png"
+    photo.write_bytes(b"fixture")
+    unrelated = str(source / "other/plate.png")
+    db = source / "parking_system.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE parking_logs(entry_image_path TEXT, exit_plate_path TEXT)")
+        conn.execute("INSERT INTO parking_logs VALUES (?,?)", (str(photo), unrelated))
+        conn.execute("CREATE TABLE rejected_exit_attempts(snapshot_json TEXT)")
+        conn.execute(
+            "INSERT INTO rejected_exit_attempts VALUES (?)",
+            (json.dumps({"exit_image_path": str(photo), "resolution_note": "kept"}),),
+        )
+    backup = create_runtime_backup(tmp_path / "demo.zip", db_path=db, uploads_dir=uploads)
+    target = tmp_path / "restored"
+    restore_runtime_backup(backup, db_path=target / db.name, uploads_dir=target / "uploads")
+    restored_photo = target / "uploads/lane/plate.png"
+    with closing(sqlite3.connect(target / db.name)) as conn:
+        assert conn.execute("SELECT * FROM parking_logs").fetchone() == (
+            str(restored_photo),
+            unrelated,
+        )
+        snapshot = json.loads(
+            conn.execute("SELECT snapshot_json FROM rejected_exit_attempts").fetchone()[0]
+        )
+    assert snapshot == {"exit_image_path": str(restored_photo), "resolution_note": "kept"}
+    assert restored_photo.read_bytes() == photo.read_bytes()

@@ -160,6 +160,8 @@ def test_vehicle_can_reenter_after_checkout(tmp_path, monkeypatch):
 
     first = parking_module.vehicle_entry("66B106999")
     exit_result = parking_module.vehicle_exit(first["ticket_id"], "66B106999")
+    assert not parking_module.vehicle_entry("66B106999")["success"]
+    assert parking_module.confirm_departure(first["ticket_id"], "operator")["success"]
     second = parking_module.vehicle_entry("66B106999")
 
     assert first["success"] is True
@@ -201,6 +203,7 @@ def test_active_ticket_query_excludes_completed_tickets(tmp_path, monkeypatch):
 
     completed = parking_module.vehicle_entry("66B106999")
     parking_module.vehicle_exit(completed["ticket_id"], "66B106999")
+    assert parking_module.confirm_departure(completed["ticket_id"], "operator")["success"]
     active = parking_module.vehicle_entry("67B106999")
 
     active_df = db_module.get_active_tickets(db_path)

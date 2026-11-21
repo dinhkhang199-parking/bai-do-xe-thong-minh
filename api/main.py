@@ -43,7 +43,17 @@ from api.schemas import (
     TicketDetailResponse,
 )
 from api.web import index_response
-from backend import billing, mb_monitor, mb_payments, mb_requests, read_queries, scan_cache
+from backend import (
+    billing,
+    demo_corrections,
+    demo_operations,
+    demo_shifts,
+    mb_monitor,
+    mb_payments,
+    mb_requests,
+    read_queries,
+    scan_cache,
+)
 from backend.app_service import (
     ProcessedPlate,
     confirm_vehicle_entry,
@@ -78,6 +88,7 @@ from backend.db import (
     fetch_ticket_detail,
     init_db,
     list_app_users,
+    rejected_exit_snapshot,
     update_app_user_active,
     update_app_user_role,
 )
@@ -85,7 +96,12 @@ from backend.logging_config import get_logger, setup_logging
 from backend.monitoring import finish_request_context, start_request_context
 from backend.openai_vision_adapter import vision_configuration_status
 from backend.parking_metrics import classify_operational_health
-from backend.parking_service import cancel_ticket, resolve_review_ticket
+from backend.parking_service import (
+    cancel_ticket,
+    confirm_departure,
+    lookup_rfid_ticket,
+    resolve_review_ticket,
+)
 from backend.production_readiness import runtime_readiness
 from backend.storage import save_uploaded_file
 from backend.validators import ValidationError, validate_image_extension
@@ -106,6 +122,8 @@ _WRITE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    if demo_operations.enabled():
+        demo_operations.initialize_demo()
     mb_monitor.monitor.start()
     logger.info("API started")
     try:
@@ -190,6 +208,7 @@ def _strip_internal_paths(value):
 
 def _sanitize_record(record: dict) -> dict:
     payload = dict(record or {})
+    payload.pop("rfid_uid", None)
     if not API_EXPOSE_INTERNAL_PATHS:
         return _strip_internal_paths(payload)
     return payload
@@ -420,7 +439,7 @@ def active_tickets(
     offset: int = Query(default=0, ge=0),
     q: str | None = Query(default=None, max_length=100),
     plate: str | None = Query(default=None, max_length=32),
-    status: str | None = Query(default=None, pattern="^(IN_PARKING|NEEDS_REVIEW)$"),
+    status: str | None = Query(default=None, pattern="^(IN_PARKING|NEEDS_REVIEW|EXIT_APPROVED)$"),
 ):
     page = read_queries.active_page(limit, offset, query=q, plate=plate, status=status)
     page["items"] = [_sanitize_record(item) for item in page["items"]]
@@ -441,10 +460,21 @@ def ticket_detail(ticket_id: str, _: AuthUser = Depends(require_roles(*ALL_ROLES
 
 
 @app.get("/tickets/{ticket_id}/images/{direction}")
-def ticket_image(ticket_id: str, direction: str, _: AuthUser = Depends(require_roles(*ALL_ROLES))):
+def ticket_image(
+    ticket_id: str,
+    direction: str,
+    _: AuthUser = Depends(require_roles(*ALL_ROLES)),
+    attempt: int | None = None,
+):
     if direction not in {"entry", "exit"}:
         raise HTTPException(status_code=404, detail="Image not found")
-    ticket = fetch_ticket_detail(ticket_id)
+    if attempt is not None and direction != "exit":
+        raise HTTPException(status_code=404, detail="Image not found")
+    ticket = (
+        rejected_exit_snapshot(ticket_id, attempt)
+        if attempt is not None
+        else fetch_ticket_detail(ticket_id)
+    )
     raw = ticket.get(direction + "_image_path") if ticket else None
     try:
         if not raw:
@@ -672,6 +702,8 @@ def vehicle_entry(
     plate_text: str | None = Form(default=None),
     ai_review_confirmed: bool = Form(default=False),
     vehicle_type: str = Form(default="motorcycle", pattern="^(motorcycle|car)$"),
+    lane_id: str | None = Form(default=None, max_length=16),
+    rfid_uid: str | None = Form(default=None, max_length=64),
     scan_token: str | None = Form(default=None, max_length=128),
     manual_only: bool = Form(default=False),
     user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
@@ -691,6 +723,8 @@ def vehicle_entry(
     result = confirm_vehicle_entry(
         final_plate,
         vehicle_type=vehicle_type,
+        lane_id=lane_id,
+        rfid_uid=rfid_uid,
         image_path=saved_path,
         detected_path=processed.ocr.get("annotated_path"),
         ocr_confidence=processed.ocr.get("confidence"),
@@ -709,6 +743,7 @@ def vehicle_entry(
 def vehicle_exit(
     request: Request,
     ticket_id: str = Form(...),
+    rfid_uid: str | None = Form(default=None, max_length=64),
     file: UploadFile = File(...),
     plate_text: str | None = Form(default=None),
     ai_review_confirmed: bool = Form(default=False),
@@ -731,6 +766,7 @@ def vehicle_exit(
     result = confirm_vehicle_exit(
         ticket_id,
         final_plate,
+        rfid_uid=rfid_uid,
         image_path=saved_path,
         detected_path=processed.ocr.get("annotated_path"),
         ocr_confidence=processed.ocr.get("confidence"),
@@ -743,6 +779,167 @@ def vehicle_exit(
     if not result.get("success"):
         return map_business_failure(result, resource="ticket")
     return ok({"ocr": _sanitize_ocr_payload(processed.ocr), "result": result})
+
+
+@app.get("/demo/lanes")
+def demo_lanes(_: AuthUser = Depends(require_roles(*ALL_ROLES))):
+    return ok(demo_operations.lane_overview())
+
+
+@app.get("/demo/shifts")
+def demo_shift_overview(_: AuthUser = Depends(require_roles(*WRITE_ROLES))):
+    response = ok(demo_shifts.overview())
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@app.post("/demo/shifts")
+def start_demo_shift(
+    request: Request,
+    previous_id: int = Form(ge=0, le=2**53 - 1),
+    opening_cash: int = Form(ge=0, le=2**53 - 1),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    return ok({"shift_id": demo_shifts.open_shift(previous_id, opening_cash, user)}, 201)
+
+
+@app.post("/demo/shifts/{shift_id}/close")
+def close_demo_shift(
+    shift_id: int,
+    request: Request,
+    counted_cash: int = Form(ge=0, le=2**53 - 1),
+    note: str = Form("", max_length=500),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    demo_shifts.close_shift(shift_id, counted_cash, note, user)
+    return ok({"shift_id": shift_id})
+
+
+@app.get("/demo/lost-cards")
+def demo_cases(_: AuthUser = Depends(require_roles(*WRITE_ROLES))):
+    return ok({"items": demo_operations.list_cases()})
+
+
+@app.post("/demo/shifts/{shift_id}/disputes")
+def report_drawer_difference(
+    shift_id: int,
+    request: Request,
+    request_id: str = Form(min_length=1, max_length=64),
+    counted_cash: int = Form(ge=0, le=2**53 - 1),
+    note: str = Form(min_length=1, max_length=500),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    return ok({"id": demo_shifts.dispute_cash(shift_id, request_id, counted_cash, note, user)})
+
+
+@app.post("/demo/drawer-disputes/{case_id}/resolve")
+def resolve_drawer_difference(
+    case_id: int,
+    request: Request,
+    counted_cash: int | None = Form(None, ge=0, le=2**53 - 1),
+    decision: str = Form("approve", pattern="^(approve|reject)$"),
+    note: str = Form(min_length=1, max_length=500),
+    user: AuthUser = Depends(require_roles("admin")),
+):
+    enforce_write_rate_limit(request, user)
+    demo_shifts.resolve_cash(case_id, counted_cash, note, user, decision)
+    return ok({"id": case_id})
+
+
+@app.get("/demo/corrections")
+def pending_corrections(_: AuthUser = Depends(require_roles(*WRITE_ROLES))):
+    return ok({"items": demo_corrections.pending()})
+
+
+@app.post("/demo/tickets/{ticket_id}/corrections")
+def request_correction(
+    ticket_id: str,
+    request: Request,
+    kind: str = Form(max_length=20),
+    source_key: str = Form(min_length=1, max_length=64),
+    request_id: str = Form(min_length=1, max_length=64),
+    note: str = Form(min_length=1, max_length=500),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    return ok(
+        {"id": demo_corrections.request_case(ticket_id, kind, source_key, request_id, note, user)}
+    )
+
+
+@app.post("/demo/corrections/{case_id}/action")
+def process_correction(
+    case_id: int,
+    request: Request,
+    action: str = Form(max_length=12),
+    note: str = Form(min_length=1, max_length=500),
+    shift_id: int | None = Form(None, ge=1, le=2**53 - 1),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    demo_corrections.act(case_id, action, note, user, shift_id)
+    return ok({"id": case_id})
+
+
+@app.post("/demo/lost-cards")
+def report_lost_card(
+    request: Request,
+    request_id: str = Form(min_length=1, max_length=64),
+    plate: str = Form(max_length=32),
+    lane: str = Form(max_length=8),
+    note: str = Form(min_length=1, max_length=500),
+    ticket_id: str | None = Form(None, max_length=64),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    return ok({"case": demo_operations.open_case(request_id, plate, lane, note, ticket_id, user)})
+
+
+@app.post("/demo/lost-cards/{case_id}/decision")
+def decide_lost_card(
+    case_id: int,
+    request: Request,
+    decision: str = Form(...),
+    note: str = Form(min_length=1, max_length=500),
+    ticket_id: str | None = Form(None, max_length=64),
+    replacement: str | None = Form(None, max_length=64),
+    user: AuthUser = Depends(require_roles("admin")),
+):
+    enforce_write_rate_limit(request, user)
+    return ok(
+        {"case": demo_operations.decide_case(case_id, decision, note, ticket_id, replacement, user)}
+    )
+
+
+@app.post("/tickets/lookup-rfid")
+def find_rfid_ticket(
+    rfid_uid: str = Form(..., max_length=64), _: AuthUser = Depends(require_roles(*WRITE_ROLES))
+):
+    ticket = lookup_rfid_ticket(rfid_uid)
+    if ticket is None:
+        raise HTTPException(404, "Không tìm thấy lượt đang mở cho thẻ RFID này.")
+    return ok({"ticket": ticket})
+
+
+@app.post("/tickets/{ticket_id}/departure")
+def record_departure(
+    ticket_id: str,
+    request: Request,
+    revision: int = Form(0, ge=0, le=2**53 - 1),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    result = (
+        confirm_departure(ticket_id, user, revision)
+        if revision
+        else confirm_departure(ticket_id, user)
+    )
+    if not result["success"]:
+        return map_business_failure(result, resource="ticket")
+    return ok({"result": result})
 
 
 @app.post("/tickets/{ticket_id}/resolve")
@@ -782,7 +979,7 @@ def get_pricing(_: AuthUser = Depends(require_roles("admin"))):
 @app.get("/payments")
 def list_payments(
     q: str = Query(default="", max_length=100),
-    payment_state: str = Query(default="", pattern="^(paid|unpaid|unconfigured)?$"),
+    payment_state: str = Query(default="", pattern="^(paid|unpaid|unconfigured|refunded)?$"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     _: AuthUser = Depends(require_roles(*ALL_ROLES)),
@@ -864,8 +1061,11 @@ def find_ticket_qr(
 
 
 @app.get("/tickets/{ticket_id}/pass")
-def ticket_qr_pass(ticket_id: str, _: AuthUser = Depends(require_roles(*ALL_ROLES))):
-    response = ok(billing.ticket_pass(ticket_id))
+def ticket_qr_pass(ticket_id: str, user: AuthUser = Depends(require_roles(*ALL_ROLES))):
+    data = billing.ticket_pass(ticket_id)
+    if user.role not in WRITE_ROLES:
+        data["ticket"].pop("corrections", None)
+    response = ok(data)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 

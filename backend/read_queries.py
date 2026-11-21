@@ -98,7 +98,7 @@ def logs_page(
 
 
 def active_page(limit=None, offset=0, db_path=None, *, query=None, plate=None, status=None):
-    where = ["status IN ('IN_PARKING','NEEDS_REVIEW')"]
+    where = ["status IN ('IN_PARKING','NEEDS_REVIEW','EXIT_APPROVED')"]
     params = []
     if status:
         where.append("status=?")
@@ -178,7 +178,7 @@ def parking_kpis(db_path=None):
         summed = "+".join(f"coalesce(sum({col}),0)" for col in confidence) or "0"
         count = "+".join(f"count({col})" for col in confidence) or "0"
         row = conn.execute(
-            """SELECT count(*),coalesce(sum(status='IN_PARKING'),0),coalesce(sum(status='COMPLETED'),0),
+            """SELECT count(*),coalesce(sum(status IN ('IN_PARKING','EXIT_APPROVED')),0),coalesce(sum(status='COMPLETED'),0),
             coalesce(sum(status='NEEDS_REVIEW'),0),coalesce(sum(status='CANCELLED'),0),coalesce(sum(match_result='MISMATCH'),0),
             coalesce(sum(coalesce(entry_manual_override,0)+coalesce(exit_manual_override,0)>0),0),"""
             + summed

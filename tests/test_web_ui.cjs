@@ -143,6 +143,125 @@ function choosePhoto(zone, name = 'dummy.jpg') {
   return file;
 }
 
+test('entry sends the reader value including leading zeros and clears it after success', async () => {
+  const ui = setup({ '/vehicle/entry': { result: { ticket_id: 'NEW' } } });
+  const zone = workflow(ui, 'entry');
+  await ui.RENDER.entry();
+  choosePhoto(zone);
+  ui.get('#entry-plate').value = '59-B1 123.45';
+  ui.get('#entry-rfid').value = 'G-3';
+  await ui.get('#entry-submit').click();
+  assert.equal(ui.requests.length, 0);
+  ui.get('#entry-rfid').value = '000f';
+  await ui.get('#entry-submit').click();
+  assert.equal(ui.requests[0].options.body.get('rfid_uid'), '000f');
+  assert.equal(ui.get('#entry-rfid').value, '');
+});
+
+test('delayed, unknown, and edited RFID scans cannot submit the previously selected ticket', async () => {
+  let release, checkout;
+  const ticket = { ticket_id: 'T1', status: 'IN_PARKING', plate_entry: '59-B1 123.45' };
+  const ui = setup(
+    {},
+    {
+      fetch: async (url, opts) => {
+        if (url.startsWith('/tickets/active'))
+          return { ok: true, json: async () => ({ items: [ticket] }) };
+        if (url.endsWith('/images/entry'))
+          return { ok: true, blob: async () => new Blob(['fixture']) };
+        if (url === '/tickets/lookup-rfid') {
+          const uid = opts.body.get('rfid_uid');
+          if (uid === '0001')
+            await new Promise((resolve) => {
+              release = resolve;
+            });
+          if (uid === '0002')
+            return { ok: false, status: 404, json: async () => ({ detail: 'Thẻ lạ' }) };
+          return { ok: true, json: async () => ({ ticket }) };
+        }
+        checkout = opts.body;
+        return { ok: true, json: async () => ({ result: { status: 'EXIT_APPROVED' } }) };
+      },
+    },
+  );
+  const zone = workflow(ui, 'exit');
+  ui.state.view = 'exit';
+  await ui.RENDER.exit();
+  choosePhoto(zone);
+  ui.get('#exit-plate').value = ticket.plate_entry;
+  ui.get('#exit-ticket').value = 'T1';
+  const input = ui.get('#exit-rfid');
+  function enter(uid) {
+    input.value = uid;
+    input.listeners.input();
+    return input.listeners.keydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
+  }
+  const stale = enter('0001');
+  await enter('0002');
+  release();
+  await stale;
+  assert.equal(ui.get('#exit-ticket').value, '');
+  await ui.get('#exit-submit').click();
+  assert.equal(checkout, undefined);
+  await enter('0003');
+  assert.equal(ui.get('#exit-entry-image').hidden, false);
+  input.value = '0004';
+  await ui.get('#exit-submit').click();
+  assert.equal(checkout, undefined);
+  await enter('0003');
+  await ui.get('#exit-submit').click();
+  assert.equal(checkout.get('ticket_id'), 'T1');
+  assert.equal(checkout.get('rfid_uid'), '0003');
+  assert.equal(input.value, '');
+});
+
+test('review approval requires a reason and submits the trimmed evidence for that ticket', async () => {
+  const ui = setup({
+    '/logs?status=NEEDS_REVIEW&limit=25&offset=0': { items: [{ ticket_id: 'T1' }] },
+  });
+  const field = element(),
+    row = { dataset: { ticket: 'T1' }, querySelector: () => field };
+  const button = element({ dataset: { action: 'APPROVE_EXIT' }, closest: () => row });
+  ui.lists['[data-action]'] = [button];
+  ui.state.view = 'review';
+  await ui.RENDER.review();
+  field.value = '  ';
+  await button.click();
+  assert.ok(field.focused);
+  assert.equal(ui.requests.length, 1);
+  field.value = '  Đối chiếu ảnh vào và ra  ';
+  await button.click();
+  assert.equal(ui.requests[1].url, '/tickets/T1/resolve');
+  assert.equal(ui.requests[1].options.body.get('note'), 'Đối chiếu ảnh vào và ra');
+});
+
+test('operator can request a fresh checkout only from a rejected review and must explain it', async () => {
+  const ui = setup({
+    '/logs?status=NEEDS_REVIEW&limit=25&offset=0': {
+      items: [{ ticket_id: 'T1', match_result: 'RESOLVED_REJECTED' }],
+    },
+    '/tickets/T1/resolve': { result: { status: 'IN_PARKING' } },
+    '/tickets/active?limit=50&status=IN_PARKING': { items: [] },
+  });
+  const field = element();
+  const row = { dataset: { ticket: 'T1' }, querySelector: () => field };
+  const button = element({ dataset: { action: 'RECHECK_EXIT' }, closest: () => row });
+  ui.state.user = { username: 'operator', role: 'operator' };
+  ui.context.showView = ui.realShowView;
+  workflow(ui, 'exit');
+  ui.lists['[data-action]'] = [button];
+  ui.state.view = 'review';
+  await ui.RENDER.review();
+  assert.match(ui.get('#view-content').innerHTML, /data-action="RECHECK_EXIT"/);
+  await button.click();
+  assert.ok(field.focused);
+  assert.equal(ui.requests.length, 1);
+  field.value = 'Xe quay lại làn';
+  await button.click();
+  assert.equal(ui.requests[1].options.body.get('resolution'), 'RECHECK_EXIT');
+  assert.equal(ui.state.view, 'exit');
+});
+
 test('switching account during reauthentication clears the previous operators photos and scan tokens', async () => {
   const ui = setup({
     '/auth/login': {
@@ -856,6 +975,32 @@ test('failed submission preserves the draft and leaves a persistent inline retry
   assert.equal(ui.get('#entry-submit').disabled, false);
   assert.equal(ui.get('#entry-plate').value, '30-AB 123.45');
   assert.equal(ui.workflowDrafts.entry.file.name, 'dummy.jpg');
+});
+
+test('a full zone replaces both success indicators from the previous entry', async () => {
+  let attempts = 0;
+  const ui = setup(
+    {},
+    {
+      fetch: async () =>
+        ++attempts === 1
+          ? { ok: true, json: async () => ({ result: { ticket_id: 'FIRST', zone: 'A' } }) }
+          : { ok: false, status: 409, json: async () => ({ detail: 'Khu A đã đầy.' }) },
+    },
+  );
+  const zone = workflow(ui, 'entry');
+  await ui.RENDER.entry();
+  choosePhoto(zone);
+  ui.get('#entry-plate').value = '59-B1 111.11';
+  await ui.get('#entry-submit').click();
+  assert.match(ui.get('#entry-result').innerHTML, /FIRST/);
+  assert.equal(ui.get('#toast').hidden, false);
+  choosePhoto(zone);
+  ui.get('#entry-plate').value = '59-B1 222.22';
+  await ui.get('#entry-submit').click();
+  assert.match(ui.get('#entry-error').textContent, /Khu A đã đầy/);
+  assert.equal(ui.get('#entry-result').innerHTML, '');
+  assert.equal(ui.get('#toast').hidden, true);
 });
 
 test('pending entry blocks navigation and double submission until its result arrives', async () => {

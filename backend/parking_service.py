@@ -1,15 +1,17 @@
 import json
 import math
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
+from backend import demo_operations
 from backend.billing import (
     LOCAL_TZ,
     VEHICLE_TYPES,
     BillingError,
+    calculate_fee,
     init_billing_schema,
     register_ticket,
 )
@@ -21,10 +23,12 @@ from backend.db import (
     append_parking_event,
 )
 from backend.plate_format import format_confirmed_plate, normalize_generic_plate_text
+from backend.validators import ValidationError, normalize_rfid_uid
 
 ACTIVE_STATUS = "IN_PARKING"
 COMPLETED_STATUS = "COMPLETED"
 NEEDS_REVIEW_STATUS = "NEEDS_REVIEW"
+EXIT_APPROVED_STATUS = "EXIT_APPROVED"
 CANCELLED_STATUS = "CANCELLED"
 PENDING_MATCH = "PENDING"
 MATCH = "MATCH"
@@ -32,7 +36,7 @@ MISMATCH = "MISMATCH"
 REVIEW_RESOLVED_MATCH = "RESOLVED_MATCH"
 REVIEW_RESOLVED_APPROVED = "RESOLVED_APPROVED"
 REVIEW_RESOLVED_REJECTED = "RESOLVED_REJECTED"
-BLOCKING_ACTIVE_STATUSES = {ACTIVE_STATUS, NEEDS_REVIEW_STATUS}
+BLOCKING_ACTIVE_STATUSES = {ACTIVE_STATUS, NEEDS_REVIEW_STATUS, EXIT_APPROVED_STATUS}
 FINAL_STATUSES = {COMPLETED_STATUS, CANCELLED_STATUS}
 LOW_CONFIDENCE_THRESHOLD = 0.55
 
@@ -143,7 +147,10 @@ def vehicle_entry(
     ocr_review_required: bool = False,
     actor: Any | None = None,
     vehicle_type: str = "motorcycle",
+    rfid_uid: str | None = None,
+    lane_id: str | None = None,
 ) -> dict[str, Any]:
+    uid = normalize_rfid_uid(rfid_uid) if rfid_uid is not None else None
     if vehicle_type not in VEHICLE_TYPES:
         raise BillingError("Loại xe không hợp lệ.", 400)
     clean_plate = _sanitize_plate_text(plate_text)
@@ -200,6 +207,9 @@ def vehicle_entry(
             "cancel_reason": "TEXT",
             "entry_actor": "TEXT",
             "exit_actor": "TEXT",
+            "rfid_uid": "TEXT",
+            "fee_cutoff_at": "TEXT",
+            "departed_at": "TEXT",
         }
         for column_name, column_type in required_columns.items():
             if column_name not in existing_columns:
@@ -209,6 +219,7 @@ def vehicle_entry(
         }
         insert_columns = [
             "ticket_id",
+            "rfid_uid",
             "plate_entry",
             "plate_exit",
             "entry_time",
@@ -235,6 +246,7 @@ def vehicle_entry(
         ]
         insert_values = [
             ticket_id,
+            uid,
             clean_plate,
             None,
             entry_time,
@@ -266,13 +278,28 @@ def vehicle_entry(
             time_index = insert_columns.index("entry_time")
             insert_columns.insert(time_index + 1, "time_in")
             insert_values.insert(time_index + 1, entry_time)
+        if (
+            uid
+            and cursor.execute(
+                f"SELECT 1 FROM parking_logs WHERE rfid_uid=? AND status IN ({placeholders})",
+                (uid, *BLOCKING_ACTIVE_STATUSES),
+            ).fetchone()
+        ):
+            return {
+                "success": False,
+                "message": "Thẻ RFID đang được dùng cho một lượt chưa kết thúc.",
+            }
+        assignment = {}
+        if demo_operations.enabled():
+            demo_operations.check_new_card(conn, uid)
+            assignment = demo_operations.assign_place(conn, ticket_id, lane_id)
         placeholders = ", ".join(["?"] * len(insert_columns))
         columns_sql = ", ".join(insert_columns)
         cursor.execute(
             f"INSERT INTO parking_logs ({columns_sql}) VALUES ({placeholders})",
             tuple(insert_values),
         )
-        register_ticket(conn, ticket_id, vehicle_type, entry_time)
+        register_ticket(conn, ticket_id, vehicle_type, entry_time, require_tariff=uid is not None)
 
         append_parking_event(
             ticket_id,
@@ -282,7 +309,11 @@ def vehicle_entry(
             plate_text=clean_plate,
             confidence=confidence,
             source=ocr_engine or "manual",
-            details={"manual_override": manual_override, "review_reason": review_reason},
+            details={
+                "manual_override": manual_override,
+                "review_reason": review_reason,
+                **assignment,
+            },
             connection=conn,
         )
         append_audit_log(
@@ -299,6 +330,7 @@ def vehicle_entry(
         "ticket_id": ticket_id,
         "plate_entry": clean_plate,
         "entry_time": entry_time,
+        **assignment,
         "status": ACTIVE_STATUS,
         "review_required": review_required,
         "review_reason": review_reason,
@@ -317,7 +349,9 @@ def vehicle_exit(
     manual_override: bool = False,
     ocr_review_required: bool = False,
     actor: Any | None = None,
+    rfid_uid: str | None = None,
 ) -> dict[str, Any]:
+    uid = normalize_rfid_uid(rfid_uid) if rfid_uid is not None else None
     clean_ticket_id = (ticket_id or "").strip()
     if not clean_ticket_id:
         return {"success": False, "message": "Ticket ID is required"}
@@ -330,15 +364,17 @@ def vehicle_exit(
     with _write_transaction() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT ticket_id, plate_entry, status, review_required FROM parking_logs WHERE ticket_id = ?",
+            """SELECT p.plate_entry, p.status, p.review_required, p.rfid_uid, p.entry_time, b.policy_json
+            FROM parking_logs p LEFT JOIN ticket_billing b ON b.ticket_id=p.ticket_id
+            WHERE p.ticket_id=?""",
             (clean_ticket_id,),
         )
         row = cursor.fetchone()
         if row is None:
             return {"success": False, "message": "Ticket ID not found"}
 
-        _, plate_entry, status, entry_review_required = row
-        if status == COMPLETED_STATUS:
+        plate_entry, status, entry_review_required, stored_uid, entry_time, policy = row
+        if status in {COMPLETED_STATUS, EXIT_APPROVED_STATUS}:
             return {"success": False, "message": "Vehicle already checked out"}
         if status == CANCELLED_STATUS:
             return {"success": False, "message": "Ticket is cancelled"}
@@ -348,6 +384,13 @@ def vehicle_exit(
                 "message": "Ticket requires review before checkout can continue",
             }
 
+        if demo_operations.enabled():
+            demo_operations.check_case_hold(conn, clean_ticket_id)
+        if stored_uid != uid:
+            return {
+                "success": False,
+                "message": "Thẻ RFID chưa khớp vé đã chọn. Quét lại đúng thẻ.",
+            }
         exit_time = _utc_like_timestamp()
         is_match = _normalized_plate_text(plate_entry) == _normalized_plate_text(clean_plate)
         match_result = MATCH if is_match else MISMATCH
@@ -358,11 +401,14 @@ def vehicle_exit(
             ocr_review_required=(ocr_review_required or bool(entry_review_required)),
         )
         review_required = bool(review_reason)
-        new_status = NEEDS_REVIEW_STATUS if review_required else COMPLETED_STATUS
+        new_status = NEEDS_REVIEW_STATUS if review_required else EXIT_APPROVED_STATUS
+        fee_amount = None
+        if policy and not review_required:
+            fee_amount = calculate_fee(entry_time, exit_time, json.loads(policy))["amount"]
         cursor.execute(
             """
             UPDATE parking_logs
-            SET plate_exit = ?, exit_time = ?, status = ?, match_result = ?,
+            SET plate_exit = ?, exit_time = ?, fee_cutoff_at = ?, status = ?, match_result = ?,
                 exit_image_path = ?, exit_detected_path = ?, exit_plate_path = ?, exit_ocr_confidence = ?, exit_ocr_engine = ?,
                 exit_ocr_text = ?, exit_manual_override = ?, review_required = ?, review_reason = ?, exit_actor = ?
             WHERE ticket_id = ? AND status = ?
@@ -370,6 +416,7 @@ def vehicle_exit(
             (
                 clean_plate,
                 exit_time,
+                None if review_required else exit_time,
                 new_status,
                 match_result,
                 image_path,
@@ -424,10 +471,82 @@ def vehicle_exit(
         "plate_entry": plate_entry,
         "plate_exit": clean_plate,
         "exit_time": exit_time,
+        "fee_amount": fee_amount,
         "match_result": match_result,
         "status": new_status,
         "review_required": review_required,
         "review_reason": review_reason,
+    }
+
+
+def _reopen_rejected_exit(ticket_id: str, actor: Any, note: str) -> dict:
+    if not note:
+        raise ValidationError("Ghi lý do cần đối chiếu lại tại làn.")
+    with _write_transaction() as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM parking_logs WHERE ticket_id=?", (ticket_id,)).fetchone()
+        if row is None:
+            return {"success": False, "message": "Ticket ID not found"}
+        if row["status"] != NEEDS_REVIEW_STATUS or row["match_result"] != REVIEW_RESOLVED_REJECTED:
+            return {
+                "success": False,
+                "message": "Chỉ đối chiếu lại sau khi đã từ chối lần ra trước.",
+            }
+        snapshot = {key: row[key] for key in row.keys() if key.startswith("exit_")}
+        for key in (
+            "plate_exit",
+            "match_result",
+            "review_reason",
+            "resolved_by",
+            "resolved_at",
+            "resolution_note",
+        ):
+            snapshot[key] = row[key]
+        attempt_id = conn.execute(
+            "INSERT INTO rejected_exit_attempts(ticket_id,snapshot_json) VALUES (?,?)",
+            (ticket_id, json.dumps(snapshot, ensure_ascii=False)),
+        ).lastrowid
+        entry = conn.execute(
+            "SELECT details_json FROM parking_events WHERE ticket_id=? AND event_type='VEHICLE_ENTRY' "
+            "ORDER BY id LIMIT 1",
+            (ticket_id,),
+        ).fetchone()
+        entry_reason = (
+            json.loads(entry[0]).get("review_reason")
+            if entry and entry[0]
+            else "ENTRY_REVIEW_UNKNOWN"
+        )
+        conn.execute(
+            """UPDATE parking_logs SET status=?,match_result=?,plate_exit=NULL,exit_time=NULL,
+            fee_cutoff_at=NULL,exit_image_path=NULL,exit_detected_path=NULL,exit_plate_path=NULL,
+            exit_ocr_confidence=NULL,exit_ocr_engine=NULL,exit_ocr_text=NULL,exit_manual_override=0,
+            exit_actor=NULL,resolved_by=NULL,resolved_at=NULL,resolution_note=NULL,
+            review_required=?,review_reason=? WHERE ticket_id=?""",
+            (ACTIVE_STATUS, PENDING_MATCH, int(bool(entry_reason)), entry_reason, ticket_id),
+        )
+        details = {"attempt_id": attempt_id, "note": note}
+        append_parking_event(
+            ticket_id,
+            "EXIT_REOPENED",
+            actor_username=_actor_name(actor),
+            actor_role=_actor_role(actor),
+            details=details,
+            connection=conn,
+        )
+        append_audit_log(
+            _actor_name(actor),
+            _actor_role(actor),
+            "ticket.reopen_exit",
+            target_type="ticket",
+            target_id=ticket_id,
+            details_json=_json_details(**details),
+            connection=conn,
+        )
+    return {
+        "success": True,
+        "ticket_id": ticket_id,
+        "status": ACTIVE_STATUS,
+        "attempt_id": attempt_id,
     }
 
 
@@ -436,14 +555,15 @@ def resolve_review_ticket(
 ) -> dict[str, Any]:
     clean_ticket_id = (ticket_id or "").strip()
     clean_resolution = (resolution or "").strip().upper()
+    if clean_resolution == "RECHECK_EXIT":
+        return _reopen_rejected_exit(clean_ticket_id, actor, (note or "").strip())
     if clean_resolution not in {"APPROVE_EXIT", "REJECT_EXIT", "MARK_MATCH"}:
         return {"success": False, "message": "Invalid resolution"}
 
-    new_status = (
-        COMPLETED_STATUS
-        if clean_resolution in {"APPROVE_EXIT", "MARK_MATCH"}
-        else NEEDS_REVIEW_STATUS
-    )
+    approved = clean_resolution != "REJECT_EXIT"
+    note = (note or "").strip()
+    if approved and not note:
+        raise ValidationError("Nhập căn cứ đối chiếu trước khi duyệt xe ra.")
     match_result = (
         REVIEW_RESOLVED_MATCH
         if clean_resolution == "MARK_MATCH"
@@ -453,7 +573,6 @@ def resolve_review_ticket(
             else REVIEW_RESOLVED_REJECTED
         )
     )
-    resolved_at = _utc_like_timestamp()
     with _write_transaction() as conn:
         cursor = conn.cursor()
         row = cursor.execute(
@@ -463,19 +582,22 @@ def resolve_review_ticket(
             return {"success": False, "message": "Ticket ID not found"}
         if row[0] != NEEDS_REVIEW_STATUS:
             return {"success": False, "message": "Ticket does not require review"}
+        resolved_at = _utc_like_timestamp()
+        new_status = EXIT_APPROVED_STATUS if approved else NEEDS_REVIEW_STATUS
         cursor.execute(
             """
             UPDATE parking_logs
-            SET status = ?, match_result = ?, review_required = ?, resolved_by = ?, resolved_at = ?, resolution_note = ?
+            SET status = ?, match_result = ?, review_required = ?, resolved_by = ?, resolved_at = ?, resolution_note = ?, fee_cutoff_at = ?
             WHERE ticket_id = ? AND status = ?
             """,
             (
                 new_status,
                 match_result,
-                0 if new_status == COMPLETED_STATUS else 1,
+                int(not approved),
                 _actor_name(actor),
                 resolved_at,
-                (note or "").strip() or None,
+                note or None,
+                resolved_at if approved else None,
                 clean_ticket_id,
                 NEEDS_REVIEW_STATUS,
             ),
@@ -506,6 +628,72 @@ def resolve_review_ticket(
     }
 
 
+def lookup_rfid_ticket(rfid_uid: str) -> dict | None:
+    uid = normalize_rfid_uid(rfid_uid)
+    with closing(_connect()) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT ticket_id, plate_entry, status FROM parking_logs WHERE rfid_uid=? "
+            "AND status IN ('IN_PARKING','NEEDS_REVIEW','EXIT_APPROVED')",
+            (uid,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def confirm_departure(ticket_id: str, actor: Any, revision: int = 0) -> dict:
+    with _write_transaction() as conn:
+        row = conn.execute(
+            """SELECT p.status, p.departed_at, p.rfid_uid IS NOT NULL OR b.policy_json IS NOT NULL,
+                      pay.receipt_id
+               FROM parking_logs p LEFT JOIN ticket_billing b ON b.ticket_id=p.ticket_id
+               LEFT JOIN parking_payments pay ON pay.ticket_id=p.ticket_id WHERE p.ticket_id=?""",
+            (ticket_id,),
+        ).fetchone()
+        if row is None:
+            return {"success": False, "message": "Ticket ID not found"}
+        status, prior_departure, receipt_required, receipt_id = row
+        if demo_operations.enabled():
+            from backend import demo_corrections
+
+            demo_corrections.assert_no_pending(conn, ticket_id)
+            if demo_corrections.revision(conn, ticket_id) != revision:
+                raise BillingError("Vé đã đính chính. Mở lại vé và kiểm tra xe trước khi xác nhận.")
+        if prior_departure:
+            return {"success": True, "departed_at": prior_departure}
+        if demo_operations.enabled():
+            demo_operations.check_case_hold(conn, ticket_id)
+        if status != EXIT_APPROVED_STATUS or (receipt_required and not receipt_id):
+            return {
+                "success": False,
+                "message": "Cần duyệt đối chiếu và ghi phiếu thu cho vé có biểu phí trước khi xác nhận xe đã ra.",
+            }
+        departed_at = _utc_like_timestamp()
+        if demo_operations.enabled():
+            from backend import demo_shifts
+
+            demo_shifts.record_event(conn, ticket_id, "departure", actor)
+        conn.execute(
+            "UPDATE parking_logs SET status=?, departed_at=? WHERE ticket_id=?",
+            (COMPLETED_STATUS, departed_at, ticket_id),
+        )
+        append_parking_event(
+            ticket_id,
+            "VEHICLE_DEPARTED",
+            actor_username=_actor_name(actor),
+            actor_role=_actor_role(actor),
+            connection=conn,
+        )
+        append_audit_log(
+            _actor_name(actor),
+            _actor_role(actor),
+            "vehicle.departure",
+            target_type="ticket",
+            target_id=ticket_id,
+            connection=conn,
+        )
+        return {"success": True, "departed_at": departed_at}
+
+
 def cancel_ticket(
     ticket_id: str, actor: Any | None = None, reason: str | None = None
 ) -> dict[str, Any]:
@@ -520,7 +708,9 @@ def cancel_ticket(
         ).fetchone()
         if row is None:
             return {"success": False, "message": "Ticket ID not found"}
-        if row[0] in FINAL_STATUSES:
+        if demo_operations.enabled():
+            demo_operations.check_case_hold(conn, clean_ticket_id)
+        if row[0] in FINAL_STATUSES or row[0] == EXIT_APPROVED_STATUS:
             return {"success": False, "message": "Finalized ticket cannot be cancelled"}
         cursor.execute(
             "UPDATE parking_logs SET status = ?, cancel_reason = ?, review_required = 0 WHERE ticket_id = ?",

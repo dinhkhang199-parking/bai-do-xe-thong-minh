@@ -1,0 +1,270 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="FR03_ban_giao_ca_Definitions" targetNamespace="urn:its:parking:analysis">
+  <bpmn:process id="FR03_ban_giao_ca_Process" name="To-Be · Giao quỹ, đối soát và giữ vé đã thu chờ xe qua" isExecutable="false">
+    <bpmn:laneSet id="FR03_ban_giao_ca_Lanes">
+      <bpmn:lane id="FR03_ban_giao_ca_Lane0" name="Ca giao">
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_S</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Paid</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Sign</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="FR03_ban_giao_ca_Lane1" name="Ca nhận">
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Count</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Match</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Dispute</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Receive</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Observe</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_End</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="FR03_ban_giao_ca_Lane2" name="Quản lý">
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Verify</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Approve</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Reject</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="FR03_ban_giao_ca_Lane3" name="Hệ thống">
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Hold</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Open</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>FR03_ban_giao_ca_Depart</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="FR03_ban_giao_ca_S" name="Vé đã duyệt">
+      <bpmn:outgoing>FR03_ban_giao_ca_F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="FR03_ban_giao_ca_Paid" name="Thu tiền, lưu phiếu Xe vẫn chiếm chỗ">
+      <bpmn:incoming>FR03_ban_giao_ca_F0</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Sign" name="Kiểm quỹ, ký bàn giao và lưu vé chờ ra">
+      <bpmn:incoming>FR03_ban_giao_ca_F1</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Count" name="Đếm quỹ thực tế">
+      <bpmn:incoming>FR03_ban_giao_ca_F2</bpmn:incoming>
+      <bpmn:incoming>FR03_ban_giao_ca_F11</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="FR03_ban_giao_ca_Match" name="Khớp số bàn giao?" gatewayDirection="Diverging">
+      <bpmn:incoming>FR03_ban_giao_ca_F3</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F4</bpmn:outgoing>
+      <bpmn:outgoing>FR03_ban_giao_ca_F5</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="FR03_ban_giao_ca_Dispute" name="Lập biên bản lệch Ghi số đếm và lý do">
+      <bpmn:incoming>FR03_ban_giao_ca_F5</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Hold" name="Lưu biên bản Chặn nhận quỹ">
+      <bpmn:incoming>FR03_ban_giao_ca_F6</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Verify" name="Kiểm đếm và đối chiếu chứng từ">
+      <bpmn:incoming>FR03_ban_giao_ca_F7</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="FR03_ban_giao_ca_Approve" name="Duyệt số xác minh?" gatewayDirection="Diverging">
+      <bpmn:incoming>FR03_ban_giao_ca_F8</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F9</bpmn:outgoing>
+      <bpmn:outgoing>FR03_ban_giao_ca_F10</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="FR03_ban_giao_ca_Reject" name="Từ chối, ghi căn cứ Yêu cầu đếm lại">
+      <bpmn:incoming>FR03_ban_giao_ca_F10</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Receive" name="Nhận ca theo số khớp hoặc số đã duyệt">
+      <bpmn:incoming>FR03_ban_giao_ca_F4</bpmn:incoming>
+      <bpmn:incoming>FR03_ban_giao_ca_F9</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Open" name="Mở đúng một ca Giữ phí, vé và thẻ">
+      <bpmn:incoming>FR03_ban_giao_ca_F12</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F13</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Observe" name="Quan sát xe thực sự qua Xác nhận trên vé">
+      <bpmn:incoming>FR03_ban_giao_ca_F13</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="FR03_ban_giao_ca_Depart" name="Lưu giờ ra và ca ra Trả chỗ và thẻ">
+      <bpmn:incoming>FR03_ban_giao_ca_F14</bpmn:incoming>
+      <bpmn:outgoing>FR03_ban_giao_ca_F15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="FR03_ban_giao_ca_End" name="Xe đã rời bãi">
+      <bpmn:incoming>FR03_ban_giao_ca_F15</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F0" sourceRef="FR03_ban_giao_ca_S" targetRef="FR03_ban_giao_ca_Paid" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F1" sourceRef="FR03_ban_giao_ca_Paid" targetRef="FR03_ban_giao_ca_Sign" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F2" sourceRef="FR03_ban_giao_ca_Sign" targetRef="FR03_ban_giao_ca_Count" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F3" sourceRef="FR03_ban_giao_ca_Count" targetRef="FR03_ban_giao_ca_Match" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F4" sourceRef="FR03_ban_giao_ca_Match" targetRef="FR03_ban_giao_ca_Receive" name="Khớp" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F5" sourceRef="FR03_ban_giao_ca_Match" targetRef="FR03_ban_giao_ca_Dispute" name="Lệch" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F6" sourceRef="FR03_ban_giao_ca_Dispute" targetRef="FR03_ban_giao_ca_Hold" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F7" sourceRef="FR03_ban_giao_ca_Hold" targetRef="FR03_ban_giao_ca_Verify" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F8" sourceRef="FR03_ban_giao_ca_Verify" targetRef="FR03_ban_giao_ca_Approve" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F9" sourceRef="FR03_ban_giao_ca_Approve" targetRef="FR03_ban_giao_ca_Receive" name="Duyệt" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F10" sourceRef="FR03_ban_giao_ca_Approve" targetRef="FR03_ban_giao_ca_Reject" name="Từ chối" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F11" sourceRef="FR03_ban_giao_ca_Reject" targetRef="FR03_ban_giao_ca_Count" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F12" sourceRef="FR03_ban_giao_ca_Receive" targetRef="FR03_ban_giao_ca_Open" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F13" sourceRef="FR03_ban_giao_ca_Open" targetRef="FR03_ban_giao_ca_Observe" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F14" sourceRef="FR03_ban_giao_ca_Observe" targetRef="FR03_ban_giao_ca_Depart" />
+    <bpmn:sequenceFlow id="FR03_ban_giao_ca_F15" sourceRef="FR03_ban_giao_ca_Depart" targetRef="FR03_ban_giao_ca_End" />
+  </bpmn:process>
+  <bpmn:collaboration id="FR03_ban_giao_ca_Collaboration">
+    <bpmn:participant id="FR03_ban_giao_ca_Pool" processRef="FR03_ban_giao_ca_Process" name="Bãi giữ xe" />
+  </bpmn:collaboration>
+  <bpmndi:BPMNDiagram id="FR03_ban_giao_ca_Diagram" name="To-Be · Giao quỹ, đối soát và giữ vé đã thu chờ xe qua">
+    <bpmndi:BPMNPlane id="FR03_ban_giao_ca_Plane" bpmnElement="FR03_ban_giao_ca_Collaboration">
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Pool_di" bpmnElement="FR03_ban_giao_ca_Pool" isHorizontal="true">
+        <dc:Bounds x="6" y="6" width="1758" height="630" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Lane0_di" bpmnElement="FR03_ban_giao_ca_Lane0" isHorizontal="true">
+        <dc:Bounds x="36" y="6" width="1728" height="130" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Lane1_di" bpmnElement="FR03_ban_giao_ca_Lane1" isHorizontal="true">
+        <dc:Bounds x="36" y="136" width="1728" height="182" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Lane2_di" bpmnElement="FR03_ban_giao_ca_Lane2" isHorizontal="true">
+        <dc:Bounds x="36" y="318" width="1728" height="175" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Lane3_di" bpmnElement="FR03_ban_giao_ca_Lane3" isHorizontal="true">
+        <dc:Bounds x="36" y="493" width="1728" height="143" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_S_di" bpmnElement="FR03_ban_giao_ca_S">
+        <dc:Bounds x="96.0" y="58.0" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="84" y="98" width="86" height="21" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Paid_di" bpmnElement="FR03_ban_giao_ca_Paid">
+        <dc:Bounds x="227.0" y="44.0" width="176" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Sign_di" bpmnElement="FR03_ban_giao_ca_Sign">
+        <dc:Bounds x="438.0" y="44.0" width="184" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Count_di" bpmnElement="FR03_ban_giao_ca_Count">
+        <dc:Bounds x="453.0" y="184.0" width="154" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Match_di" bpmnElement="FR03_ban_giao_ca_Match" isMarkerVisible="true">
+        <dc:Bounds x="723.0" y="192.0" width="44" height="44" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="675" y="160" width="140" height="21" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Dispute_di" bpmnElement="FR03_ban_giao_ca_Dispute">
+        <dc:Bounds x="657.5" y="247.0" width="175" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Hold_di" bpmnElement="FR03_ban_giao_ca_Hold">
+        <dc:Bounds x="662.0" y="522.0" width="166" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Verify_di" bpmnElement="FR03_ban_giao_ca_Verify">
+        <dc:Bounds x="892.0" y="371.0" width="172" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Approve_di" bpmnElement="FR03_ban_giao_ca_Approve" isMarkerVisible="true">
+        <dc:Bounds x="1173.0" y="379.0" width="44" height="44" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1123" y="350" width="144" height="21" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Reject_di" bpmnElement="FR03_ban_giao_ca_Reject">
+        <dc:Bounds x="442.5" y="371.0" width="175" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Receive_di" bpmnElement="FR03_ban_giao_ca_Receive">
+        <dc:Bounds x="1098.0" y="184.0" width="194" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Open_di" bpmnElement="FR03_ban_giao_ca_Open">
+        <dc:Bounds x="1328.0" y="522.0" width="174" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Observe_di" bpmnElement="FR03_ban_giao_ca_Observe">
+        <dc:Bounds x="1318.5" y="184.0" width="193" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_Depart_di" bpmnElement="FR03_ban_giao_ca_Depart">
+        <dc:Bounds x="1534.0" y="522.0" width="180" height="60" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FR03_ban_giao_ca_End_di" bpmnElement="FR03_ban_giao_ca_End">
+        <dc:Bounds x="1608.0" y="198.0" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1578" y="244" width="92" height="21" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F0_di" bpmnElement="FR03_ban_giao_ca_F0">
+        <di:waypoint x="128.0" y="74.0" />
+        <di:waypoint x="227.0" y="74.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F1_di" bpmnElement="FR03_ban_giao_ca_F1">
+        <di:waypoint x="403.0" y="74.0" />
+        <di:waypoint x="438.0" y="74.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F2_di" bpmnElement="FR03_ban_giao_ca_F2">
+        <di:waypoint x="530.0" y="104.0" />
+        <di:waypoint x="530.0" y="184.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F3_di" bpmnElement="FR03_ban_giao_ca_F3">
+        <di:waypoint x="607.0" y="214.0" />
+        <di:waypoint x="723.0" y="214.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F4_di" bpmnElement="FR03_ban_giao_ca_F4">
+        <di:waypoint x="767.0" y="214.0" />
+        <di:waypoint x="1098.0" y="214.0" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="969" y="189" width="47" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F5_di" bpmnElement="FR03_ban_giao_ca_F5">
+        <di:waypoint x="745.0" y="236.0" />
+        <di:waypoint x="745.0" y="247.0" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="758" y="230" width="43" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F6_di" bpmnElement="FR03_ban_giao_ca_F6">
+        <di:waypoint x="745.0" y="307.0" />
+        <di:waypoint x="745.0" y="522.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F7_di" bpmnElement="FR03_ban_giao_ca_F7">
+        <di:waypoint x="828.0" y="552.0" />
+        <di:waypoint x="978.0" y="552.0" />
+        <di:waypoint x="978.0" y="431.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F8_di" bpmnElement="FR03_ban_giao_ca_F8">
+        <di:waypoint x="1064.0" y="401.0" />
+        <di:waypoint x="1173.0" y="401.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F9_di" bpmnElement="FR03_ban_giao_ca_F9">
+        <di:waypoint x="1195.0" y="379.0" />
+        <di:waypoint x="1195.0" y="244.0" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1199" y="302" width="48" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F10_di" bpmnElement="FR03_ban_giao_ca_F10">
+        <di:waypoint x="1195.0" y="423.0" />
+        <di:waypoint x="1195.0" y="467.0" />
+        <di:waypoint x="530.0" y="467.0" />
+        <di:waypoint x="530.0" y="431.0" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="602" y="442" width="60" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F11_di" bpmnElement="FR03_ban_giao_ca_F11">
+        <di:waypoint x="530.0" y="371.0" />
+        <di:waypoint x="530.0" y="244.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F12_di" bpmnElement="FR03_ban_giao_ca_F12">
+        <di:waypoint x="1292.0" y="214.0" />
+        <di:waypoint x="1308" y="214" />
+        <di:waypoint x="1308" y="552" />
+        <di:waypoint x="1328.0" y="552.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F13_di" bpmnElement="FR03_ban_giao_ca_F13">
+        <di:waypoint x="1415.0" y="522.0" />
+        <di:waypoint x="1415.0" y="244.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F14_di" bpmnElement="FR03_ban_giao_ca_F14">
+        <di:waypoint x="1511.5" y="214.0" />
+        <di:waypoint x="1528" y="214" />
+        <di:waypoint x="1528" y="552" />
+        <di:waypoint x="1534.0" y="552.0" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FR03_ban_giao_ca_F15_di" bpmnElement="FR03_ban_giao_ca_F15">
+        <di:waypoint x="1624.0" y="522.0" />
+        <di:waypoint x="1624.0" y="230.0" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

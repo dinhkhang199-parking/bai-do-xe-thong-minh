@@ -214,11 +214,19 @@ def main():
             )
             check(
                 "review_resolved",
-                resolved.status_code == 200 and resolved.json()["result"]["status"] == "COMPLETED",
+                resolved.status_code == 200
+                and resolved.json()["result"]["status"] == "EXIT_APPROVED",
             )
             finance = session.get(
                 url + f"/tickets/{ticket}/finance", headers=operator, timeout=5
             ).json()["finance"]
+            check(
+                "qr_unpaid_departure_blocked",
+                session.post(
+                    url + f"/tickets/{ticket}/departure", headers=operator, timeout=5
+                ).status_code
+                == 409,
+            )
             payment = {
                 "amount": finance["amount"],
                 "quote_id": finance["quote_id"],
@@ -238,6 +246,142 @@ def main():
                 and again.json()["already_paid"] is True
                 and again.json()["receipt"]["receipt_id"]
                 == receipt.json()["receipt"]["receipt_id"],
+            )
+            departed_qr = session.post(
+                url + f"/tickets/{ticket}/departure", headers=operator, timeout=5
+            )
+            check(
+                "qr_departure_after_receipt",
+                departed_qr.status_code == 200
+                and bool(departed_qr.json()["result"]["departed_at"]),
+            )
+            card = {"rfid_uid": "000a21", "manual_only": "true", "ai_review_confirmed": "true"}
+            entry_path = "/vehicle/entry"
+            plate = "59-B1 888.11"
+            issued = form(entry_path, operator, plate_text=plate, **card)
+            check("rfid_issued", issued.status_code == 201)
+            rfid_ticket = issued.json()["result"]["ticket_id"]
+            card_path = url + f"/tickets/{rfid_ticket}"
+
+            def scan(uid, user=operator):
+                return session.post(
+                    url + "/tickets/lookup-rfid", headers=user, data={"rfid_uid": uid}, timeout=5
+                )
+
+            check("rfid_unknown", scan("000A22").status_code == 404)
+            check("rfid_viewer_denied", scan("000A21", viewer).status_code == 403)
+            check(
+                "rfid_resolves_leading_zeroes",
+                scan("000A21").json()["ticket"]["ticket_id"] == rfid_ticket,
+            )
+            check(
+                "rfid_duplicate_blocked",
+                form(entry_path, operator, plate_text="59-B1 888.12", **card).status_code == 409,
+            )
+            check(
+                "rfid_missing_at_exit_blocked",
+                form(
+                    "/vehicle/exit",
+                    operator,
+                    ticket_id=rfid_ticket,
+                    plate_text=plate,
+                    manual_only="true",
+                    ai_review_confirmed="true",
+                ).status_code
+                == 409,
+            )
+            discrepancy = form(
+                "/vehicle/exit", operator, ticket_id=rfid_ticket, plate_text="59-B1 888.19", **card
+            )
+            check(
+                "rfid_new_attempt_mismatch",
+                discrepancy.json()["result"]["status"] == "NEEDS_REVIEW",
+            )
+            rejected = session.post(
+                card_path + "/resolve",
+                headers=operator,
+                data={"resolution": "REJECT_EXIT", "note": "Wrong vehicle"},
+                timeout=5,
+            )
+            check(
+                "rfid_attempt_rejected",
+                rejected.json()["result"]["match_result"] == "RESOLVED_REJECTED",
+            )
+            reopen = {"resolution": "RECHECK_EXIT", "note": "Vehicle returned to the lane"}
+            check(
+                "rfid_viewer_cannot_reopen",
+                session.post(
+                    card_path + "/resolve", headers=viewer, data=reopen, timeout=5
+                ).status_code
+                == 403,
+            )
+            reopened = session.post(
+                card_path + "/resolve", headers=operator, data=reopen, timeout=5
+            ).json()["result"]
+            check(
+                "rfid_same_visit_reopened",
+                reopened["ticket_id"] == rfid_ticket and reopened["status"] == "IN_PARKING",
+            )
+            evidence = session.get(
+                card_path + "/images/exit",
+                params={"attempt": reopened["attempt_id"]},
+                headers=operator,
+                timeout=5,
+            )
+            check(
+                "rejected_exit_photo_archived",
+                evidence.status_code == 200 and evidence.content == picture,
+            )
+            check(
+                "current_exit_photo_cleared",
+                session.get(card_path + "/images/exit", headers=operator, timeout=5).status_code
+                == 404,
+            )
+            approved = form(
+                "/vehicle/exit", operator, ticket_id=rfid_ticket, plate_text=plate, **card
+            )
+            check(
+                "rfid_match_ready_to_collect",
+                approved.status_code == 200
+                and approved.json()["result"]["status"] == "EXIT_APPROVED",
+            )
+            check(
+                "rfid_unpaid_departure_blocked",
+                session.post(card_path + "/departure", headers=operator, timeout=5).status_code
+                == 409,
+            )
+            fee = session.get(card_path + "/finance", headers=operator, timeout=5).json()["finance"]
+            paid = session.post(
+                card_path + "/payment",
+                headers=operator,
+                json={**payment, "quote_id": fee["quote_id"], "amount": fee["amount"]},
+                timeout=5,
+            )
+            check(
+                "rfid_payment_recorded",
+                paid.status_code == 200 and paid.json()["receipt"]["amount"] == fee["amount"],
+            )
+            check(
+                "rfid_paid_vehicle_still_present",
+                scan("000A21").json()["ticket"]["status"] == "EXIT_APPROVED",
+            )
+            check(
+                "rfid_viewer_cannot_release",
+                session.post(card_path + "/departure", headers=viewer, timeout=5).status_code
+                == 403,
+            )
+            departed = session.post(card_path + "/departure", headers=operator, timeout=5)
+            check("rfid_departed", departed.status_code == 200)
+            retried = session.post(card_path + "/departure", headers=operator, timeout=5)
+            check(
+                "rfid_departure_retry",
+                retried.status_code == 200
+                and retried.json()["result"] == departed.json()["result"],
+            )
+            check("rfid_closed_lookup", scan("000A21").status_code == 404)
+            check(
+                "rfid_reissued_after_departure",
+                form(entry_path, operator, plate_text=plate, **card).status_code == 201,
             )
             check(
                 "bank_connection_disabled",

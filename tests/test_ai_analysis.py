@@ -253,7 +253,8 @@ def test_human_confirmed_ai_result_can_complete(tmp_path, monkeypatch):
     result = app_service.confirm_vehicle_exit(
         entry["ticket_id"], "66B106999", ocr_engine="openai-vision", manual_override=True
     )
-    assert result["status"] == "COMPLETED"
+    assert result["status"] == "EXIT_APPROVED"
+    assert parking_service.confirm_departure(entry["ticket_id"], "operator")["success"]
 
 
 def test_config_writer_preserves_unrelated_settings(tmp_path):

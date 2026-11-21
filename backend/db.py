@@ -38,7 +38,10 @@ CREATE TABLE IF NOT EXISTS parking_logs (
     resolution_note TEXT,
     cancel_reason TEXT,
     entry_actor TEXT,
-    exit_actor TEXT
+    exit_actor TEXT,
+    rfid_uid TEXT,
+    fee_cutoff_at TEXT,
+    departed_at TEXT
 )
 """
 
@@ -152,6 +155,9 @@ def _ensure_parking_logs_columns(cursor):
             "cancel_reason": "TEXT",
             "entry_actor": "TEXT",
             "exit_actor": "TEXT",
+            "rfid_uid": "TEXT",
+            "fee_cutoff_at": "TEXT",
+            "departed_at": "TEXT",
         },
     )
 
@@ -171,14 +177,21 @@ def _ensure_app_user_columns(cursor):
 
 
 def apply_migrations(db_path=DB_PATH):
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn, conn:
         with closing(conn.cursor()) as cursor:
             cursor.execute(SCHEMA_MIGRATIONS_SCHEMA)
             cursor.execute(PARKING_LOGS_SCHEMA)
             cursor.execute(USERS_SCHEMA)
             cursor.execute(AUDIT_LOGS_SCHEMA)
             cursor.execute(PARKING_EVENTS_SCHEMA)
+            cursor.execute("""CREATE TABLE IF NOT EXISTS rejected_exit_attempts (
+                id INTEGER PRIMARY KEY, ticket_id TEXT NOT NULL, snapshot_json TEXT NOT NULL
+            )""")
             _ensure_parking_logs_columns(cursor)
+            cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_open_rfid ON parking_logs(rfid_uid) "
+                "WHERE rfid_uid IS NOT NULL AND status IN ('IN_PARKING','NEEDS_REVIEW','EXIT_APPROVED')"
+            )
             _ensure_app_user_columns(cursor)
             from backend.billing import init_billing_schema
 
@@ -239,14 +252,14 @@ def init_db(db_path=DB_PATH):
 
 
 def fetch_logs(db_path=DB_PATH) -> pd.DataFrame:
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn:
         return pd.read_sql_query("SELECT * FROM parking_logs ORDER BY entry_time DESC", conn)
 
 
 def get_active_tickets(db_path=DB_PATH) -> pd.DataFrame:
     with _connect(db_path) as conn:
         return pd.read_sql_query(
-            "SELECT ticket_id, plate_entry, entry_time, status, review_required, review_reason FROM parking_logs WHERE status IN ('IN_PARKING', 'NEEDS_REVIEW') ORDER BY entry_time DESC",
+            "SELECT ticket_id, plate_entry, entry_time, status, review_required, review_reason FROM parking_logs WHERE status IN ('IN_PARKING', 'NEEDS_REVIEW', 'EXIT_APPROVED') ORDER BY entry_time DESC",
             conn,
         )
 
@@ -258,6 +271,15 @@ def fetch_ticket_detail(ticket_id: str, db_path=DB_PATH) -> dict | None:
             "SELECT * FROM parking_logs WHERE ticket_id = ?", ((ticket_id or "").strip(),)
         ).fetchone()
         return dict(row) if row else None
+
+
+def rejected_exit_snapshot(ticket_id: str, attempt_id: int, db_path=DB_PATH) -> dict | None:
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT snapshot_json FROM rejected_exit_attempts WHERE ticket_id=? AND id=?",
+            (ticket_id, attempt_id),
+        ).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def fetch_app_user(username: str, db_path=DB_PATH) -> dict | None:

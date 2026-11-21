@@ -1,6 +1,6 @@
 # Kiến trúc ITS Parking
 
-Bản đồ source hiện tại, cập nhật 03/11/2026. Phạm vi: đồ án phần mềm năm 3, phần cứng mô phỏng. Frontend là SPA HTML/CSS/JavaScript được FastAPI phục vụ; Streamlit chỉ còn trong tên tương thích của một số hàm/cấu hình và tài liệu lịch sử.
+Bản đồ source hiện tại, cập nhật 21/11/2026. Phạm vi: đồ án phần mềm năm 3, phần cứng mô phỏng trong demo ngoại tuyến. Frontend là SPA HTML/CSS/JavaScript được FastAPI phục vụ; Streamlit chỉ còn trong tên tương thích của một số hàm/cấu hình và tài liệu lịch sử.
 
 ```mermaid
 flowchart LR
@@ -42,17 +42,22 @@ API router và `app.js` còn lớn; các nghiệp vụ dữ liệu đã ở back
 ```mermaid
 stateDiagram-v2
     [*] --> IN_PARKING: biển đầy đủ + chưa có vé mở
-    IN_PARKING --> COMPLETED: biển ra khớp chính xác
+    IN_PARKING --> EXIT_APPROVED: bảo vệ xác nhận ảnh và biển khớp
     IN_PARKING --> NEEDS_REVIEW: lệch biển
     NEEDS_REVIEW --> NEEDS_REVIEW: REJECT_EXIT
-    NEEDS_REVIEW --> COMPLETED: MARK_MATCH / APPROVE_EXIT có quyền
+    NEEDS_REVIEW --> IN_PARKING: mở lại lượt bị từ chối để đối chiếu
+    NEEDS_REVIEW --> EXIT_APPROVED: MARK_MATCH / APPROVE_EXIT có quyền
+    EXIT_APPROVED --> EXIT_APPROVED: ghi một phiếu nếu vé có biểu phí
+    EXIT_APPROVED --> COMPLETED: bảo vệ xác nhận xe đã qua và đủ điều kiện thu
     IN_PARKING --> CANCELLED: admin + lý do
     NEEDS_REVIEW --> CANCELLED: admin + lý do
     COMPLETED --> [*]
     CANCELLED --> [*]
 ```
 
-`COMPLETED` là hoàn tất đối chiếu xe ra, **không đồng nghĩa đã thanh toán** hoặc đã mở barrier thật. Thanh toán là bản ghi riêng và chỉ được ghi khi vé đủ điều kiện. Một biển không thể có hai vé ở IN_PARKING/NEEDS_REVIEW. Kiểm tra rồi ghi trong `BEGIN IMMEDIATE` để tránh hai request cùng vượt kiểm tra.
+Trên lượt mới, `EXIT_APPROVED` ghi nhận đã duyệt đối chiếu. Vé có biểu phí (kể cả phí bằng 0) cần phiếu trước khi bảo vệ xác nhận xe qua. Vé QR không áp dụng biểu phí đi thẳng từ bước duyệt đến bước xác nhận xe qua. Tiền và giờ rời bãi là hai dữ liệu riêng. Trong ba trạng thái đang mở, biển và thẻ RFID đang gắn với lượt, xe vẫn chiếm chỗ ở khu demo. Khi xác nhận xe qua thành công, giao dịch lưu `departed_at` và `COMPLETED`; khu có lại một chỗ và thẻ đang gắn với vé có thể cấp lại. Gửi lại trả về giờ rời bãi đã lưu. Thẻ cũ đã bị khóa do báo mất tiếp tục bị khóa.
+
+Trong demo ngoại tuyến, bảo vệ lập hồ sơ khi khách báo mất thẻ. Hồ sơ mở đã gắn vé sẽ chặn cho xe qua. Quản trị viên ghi căn cứ rồi từ chối, hoặc khóa mã cũ và gắn thẻ rảnh thay thế vào chính vé đó. Sơ đồ và các nhánh xử lý nằm trong [đặc tả FR02](docs/ITS_APPLICATION_REQUIREMENTS.md#fr02-đối-chiếu-và-duyệt-xe-ra).
 
 ## Nhận ảnh và xác nhận
 
@@ -132,3 +137,11 @@ Mất kết nối không được đánh dấu đã trả. Model/worker/camera t
 - **Không tự chấm điểm:** `/system/scorecard` và báo cáo mô tả bằng chứng. Điểm học phần do rubric và phần bảo vệ quyết định.
 
 Xem `docs/REQUIREMENTS_TRACEABILITY.md`, `docs/TESTING_AND_REPRODUCIBILITY.md`, `docs/FIELD_BENCHMARK_PROTOCOL.md`, `docs/THIRD_PARTY_AND_CONTRIBUTIONS.md`. Số test chính thức lấy từ báo cáo cùng source hash, không duy trì một con số cứng dễ lỗi thời trong tài liệu kiến trúc.
+
+## Đối soát và đính chính ở bản demo
+
+Màn hình Bàn giao ca đọc biên bản gốc và các lần kiểm đếm từ `demo_drawer_disputes`. Mỗi ca có tối đa một tranh chấp đang chờ. Quản lý ghi số xác minh khi duyệt. Việc nhận quỹ kiểm tra lại ca gần nhất trong giao dịch ghi của SQLite.
+
+Từ Thanh toán hoặc Xe ra, nhân viên mở vé, chọn phiếu hoặc lần xác nhận ra cần đính chính. Mục Cần kiểm tra mở lại cùng hồ sơ. `demo_corrections` lưu căn cứ, quyết định, người thao tác và thời điểm. Trong một giao dịch, máy chủ kiểm tra trạng thái, giữ bản phiếu gốc nếu thay phiếu có hiệu lực, cập nhật vé và ghi sự kiện. Khi có đính chính, báo phí và xác nhận xe ra dùng phiên bản mới của vé. Hai lần gửi cùng một quyết định chỉ có một tác động nghiệp vụ.
+
+[BPMN bàn giao ca](docs/phan-tich-nghiep-vu/FR03-ban-giao-ca.bpmn) · [BPMN đính chính phí](docs/phan-tich-nghiep-vu/FR03-dinh-chinh-tien.bpmn) · [BPMN xe ra nhầm](docs/phan-tich-nghiep-vu/FR02-xe-ra-nham.bpmn)

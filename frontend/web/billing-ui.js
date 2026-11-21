@@ -1,4 +1,4 @@
-/* global $, api, badge, bindMBTransfer, cameraClosers, canWrite, createVisibilityPoller, emptyState, esc, formatTime, icon, initQuickPaymentQR, jsQR, mbMonitorMessage, mbTransferMarkup, openQuickPaymentQR, previewCleanups, showView, state, stopMBTransfer, toast */
+/* global correctionMarkup, bindCorrections, $, api, badge, bindMBTransfer, cameraClosers, canWrite, createVisibilityPoller, emptyState, esc, formatTime, icon, initQuickPaymentQR, jsQR, mbMonitorMessage, mbTransferMarkup, openQuickPaymentQR, previewCleanups, showView, state, statusBadge, stopMBTransfer, toast */
 /* exported renderPayments, renderPricing, qrLookupMarkup, bindQRLookup, initTicketTools */
 'use strict';
 
@@ -25,10 +25,10 @@ async function renderPayments() {
     <p class="pricing-intro">Chọn vé đã xác nhận xe ra để thu tiền hoặc xem lại phiếu thu.</p>
     ${canWrite() ? '<p class="ticket-note">QR nhập số tiền và QR theo vé hỗ trợ tự đối soát khi kết nối MB sẵn sàng.</p>' : ''}
     <div id="payments-notices"></div>
-    <div class="form-row payments-filters"><label>Trạng thái phí<select id="payments-filter"><option value="">Tất cả</option><option value="unpaid">Chưa thu tiền</option><option value="paid">Đã thu tiền</option><option value="unconfigured">Chưa có biểu phí</option></select></label>
+    <div class="form-row payments-filters"><label>Trạng thái phí<select id="payments-filter"><option value="">Tất cả</option><option value="unpaid">Chưa thu tiền</option><option value="paid">Đã thu tiền</option><option value="refunded">Đã hoàn tiền</option><option value="unconfigured">Chưa có biểu phí</option></select></label>
       <label>Tìm vé<input id="payments-search" type="search" maxlength="100" placeholder="Biển số hoặc mã vé" /></label>
       ${canWrite() ? '<button type="button" class="btn btn-soft" id="payments-entry">Ghi nhận xe vào</button>' : ''}</div>
-    <div class="table-wrap log-table" tabindex="0" role="region" aria-label="Danh sách thanh toán"><table><thead><tr><th>Vé / biển số</th><th>Giờ ra</th><th>Trạng thái phí</th><th>Số tiền</th><th>Hình thức thu</th><th>Thao tác</th></tr></thead><tbody id="payments-body"></tbody></table></div>
+    <div class="table-wrap log-table" tabindex="0" role="region" aria-label="Danh sách thanh toán"><table><thead><tr><th>Vé / biển số</th><th>Giờ chốt phí</th><th>Trạng thái phí</th><th>Số tiền</th><th>Hình thức thu</th><th>Thao tác</th></tr></thead><tbody id="payments-body"></tbody></table></div>
     <div class="log-pagination"><button class="btn btn-soft" id="payments-prev" type="button" disabled>Trang trước</button><span id="payments-page" role="status"></span><button class="btn btn-soft" id="payments-next" type="button" disabled>Trang sau</button></div>
     <section class="quick-history"><h3>Lịch sử QR nhập số tiền</h3><p id="quick-monitor-status" class="ticket-note" role="status">Đang kiểm tra trạng thái MB…</p>
       <div class="form-row payments-filters"><label>Trạng thái QR<select id="quick-history-filter"><option value="">Tất cả</option><option value="pending">Chờ MB</option><option value="paid">Đã thanh toán</option><option value="expired">Hết hạn</option><option value="cancelled">Đã dừng</option></select></label>
@@ -67,6 +67,7 @@ async function renderPayments() {
   }
   function rows(items) {
     const labels = {
+      refunded: ['Đã hoàn tiền', 'neutral'],
       paid: ['Đã thu tiền', 'success'],
       unpaid: ['Chưa thu tiền', 'warning'],
       unconfigured: ['Chưa có biểu phí', 'neutral'],
@@ -83,11 +84,13 @@ async function renderPayments() {
           const [label, tone] = labels[item.payment_state] || ['Cần kiểm tra', 'warning'];
           const action =
             item.payment_state === 'paid'
-              ? 'Xem phiếu thu'
+              ? item.status === 'EXIT_APPROVED' && canWrite()
+                ? 'Xác nhận xe đã ra'
+                : 'Xem phiếu thu'
               : item.payment_state === 'unpaid' && canWrite()
                 ? 'Thanh toán'
                 : 'Mở vé';
-          return `<tr><td><strong class="plate">${esc(item.plate_entry || '—')}</strong><small class="payment-ticket-id">${esc(item.ticket_id)}</small></td><td class="time-cell">${formatTime(item.exit_time)}</td><td>${badge(label, tone)}</td><td>${item.amount == null ? '—' : money(item.amount)}</td><td>${esc(methods[item.method] || '—')}</td><td>${ticketAction(item.ticket_id, action)}</td></tr>`;
+          return `<tr><td><strong class="plate">${esc(item.plate_entry || '—')}</strong><small class="payment-ticket-id">${esc(item.ticket_id)}</small></td><td class="time-cell">${formatTime(item.fee_cutoff_at || item.exit_time)}</td><td>${badge(label, tone)}</td><td>${item.amount == null ? '—' : money(item.amount)}</td><td>${esc(methods[item.method] || '—')}</td><td>${ticketAction(item.ticket_id, action)}</td></tr>`;
         })
         .join('') ||
       `<tr><td colspan="6">${emptyState('search', 'Chưa có vé phù hợp', 'Vé đã xác nhận xe ra sẽ xuất hiện ở đây. Bạn có thể đổi bộ lọc hoặc tìm mã vé khác.')}</td></tr>`;
@@ -275,29 +278,56 @@ async function openTicketPass(id) {
     const t = data.ticket,
       f = data.finance,
       receipt = f.receipt;
+    const pending = t.corrections?.cases.some((c) => ['PENDING', 'AUTHORIZED'].includes(c.status));
+    const readyToDepart =
+      !pending &&
+      t.status === 'EXIT_APPROVED' &&
+      (receipt || (f.state === 'unconfigured' && !t.uses_rfid)) &&
+      canWrite();
     const label = {
-      paid: 'Đã thu tiền',
+      refunded: 'Đã hoàn tiền · thực thu còn lại',
+      paid: t.status === 'EXIT_APPROVED' ? 'Đã thu tiền · Chờ xe ra' : 'Đã thu tiền',
       unpaid: 'Chưa thu tiền',
       estimate: 'Tạm tính',
       unconfigured: 'Chưa áp dụng phí',
       cancelled: 'Đã hủy',
     }[f.state];
+    const resultAction = $('#exit-result [data-ticket-pass]');
+    if (resultAction?.dataset.ticketPass === id && t.departed_at) {
+      $('#exit-result h3').textContent = 'Đã xác nhận xe ra khỏi bãi';
+      $('#exit-result-status').innerHTML = statusBadge('COMPLETED');
+      resultAction.textContent = receipt ? 'Xem phiếu thu' : 'Xem vé';
+    } else if (resultAction?.dataset.ticketPass === id && readyToDepart) {
+      $('#exit-result h3').textContent = receipt
+        ? 'Đã thu tiền · chờ xe qua'
+        : 'Đã đối chiếu · chờ xe qua';
+      resultAction.textContent = 'Xác nhận xe đã ra';
+      $('#exit-result-status').innerHTML = statusBadge(t.status);
+    } else if (resultAction?.dataset.ticketPass === id && t.status === 'EXIT_APPROVED') {
+      $('#exit-result-status').innerHTML = statusBadge(t.status);
+      $('#exit-result h3').textContent = pending ? 'Chờ xử lý đính chính' : label || 'Đã đối chiếu';
+      resultAction.textContent = f.payable && !pending && canWrite() ? 'Thu tiền' : 'Xem vé';
+    }
     const receiptHTML = receipt
-      ? `<dl class="ticket-facts"><div><dt>Số phiếu thu</dt><dd>${esc(receipt.receipt_id)}</dd></div><div><dt>Hình thức</dt><dd>${receipt.method === 'cash' ? 'Tiền mặt' : receipt.verification === 'mb_verified' ? 'MB · đã đối soát' : 'Chuyển khoản · xác nhận thủ công'}</dd></div>${receipt.bank_reference ? `<div><dt>Mã giao dịch MB</dt><dd>${esc(receipt.bank_reference)}</dd></div>` : ''}<div><dt>Khách đưa</dt><dd>${money(receipt.received_amount)}</dd></div><div><dt>Tiền thừa</dt><dd>${money(receipt.change_amount)}</dd></div><div><dt>Người thu</dt><dd>${esc(receipt.paid_by)}</dd></div><div><dt>Lúc thu</dt><dd>${formatTime(receipt.paid_at)}</dd></div></dl>`
+      ? `<dl class="ticket-facts"><div><dt>Số phiếu thu</dt><dd>${esc(receipt.receipt_id)}</dd></div><div><dt>Số tiền trên phiếu gốc</dt><dd>${money(receipt.amount)}</dd></div><div><dt>Hình thức</dt><dd>${receipt.method === 'cash' ? 'Tiền mặt' : receipt.verification === 'mb_verified' ? 'MB · đã đối soát' : 'Chuyển khoản · xác nhận thủ công'}</dd></div>${receipt.bank_reference ? `<div><dt>Mã giao dịch MB</dt><dd>${esc(receipt.bank_reference)}</dd></div>` : ''}<div><dt>Khách đưa</dt><dd>${money(receipt.received_amount)}</dd></div><div><dt>Tiền thừa</dt><dd>${money(receipt.change_amount)}</dd></div><div><dt>Người thu</dt><dd>${esc(receipt.paid_by)}</dd></div><div><dt>Lúc thu</dt><dd>${formatTime(receipt.paid_at)}</dd></div></dl>`
       : '';
     content.innerHTML = `<div class="ticket-layout"><section class="ticket-pass">
       <h3>Bãi đỗ xe thông minh · Vé gửi xe</h3><p class="ticket-plate">${esc(t.plate_entry || 'Chưa rõ biển số')}</p>
+      <strong class="ticket-qr-label">QR vé gửi xe · dùng để tra vé</strong>
       <img class="ticket-qr-image" src="${esc(data.qr_image)}" alt="Mã QR của vé ${esc(t.ticket_id)}" />
       <p class="ticket-code">${esc(t.ticket_id)}</p>
       <div id="mb-qr-display" class="mb-qr-display"></div>
-      <dl class="ticket-facts"><div><dt>Loại xe</dt><dd>${vehicleLabel(t.vehicle_type)}</dd></div><div><dt>Giờ vào</dt><dd>${formatTime(t.entry_time)}</dd></div><div><dt>Giờ ra</dt><dd>${formatTime(t.exit_time)}</dd></div></dl>
+      <dl class="ticket-facts"><div><dt>Loại xe</dt><dd>${vehicleLabel(t.vehicle_type)}</dd></div><div><dt>Giờ vào</dt><dd>${formatTime(t.entry_time)}</dd></div><div><dt>Giờ đối chiếu xe ra</dt><dd>${formatTime(t.exit_time)}</dd></div>${t.fee_cutoff_at ? `<div><dt>Giờ duyệt và chốt phí</dt><dd>${formatTime(t.fee_cutoff_at)}</dd></div>` : ''}${t.departed_at || t.status === 'EXIT_APPROVED' ? `<div><dt>Xe qua cổng</dt><dd>${t.departed_at ? formatTime(t.departed_at) : 'Chưa xác nhận'}</dd></div>` : ''}</dl>
+      ${t.shifts?.payment ? `<p>Thu tiền ở ca ${esc(t.shifts.payment)}</p>` : ''}${t.shifts?.departure ? `<p>Xe qua cổng ở ca ${esc(t.shifts.departure)}</p>` : ''}
       <p class="ticket-note">Giữ vé để đối chiếu khi lấy xe. Mã QR không xác nhận đã thu tiền.</p>
       <div class="row-actions no-print"><button type="button" class="btn btn-soft" id="ticket-print">In vé / phiếu thu</button><a class="btn btn-soft" href="${esc(data.qr_image)}" download="ve-${esc(t.ticket_id)}.png">Tải QR</a></div>
     </section><section class="ticket-charge"><h3>Phí gửi xe</h3><p>${badge(label, f.state === 'paid' ? 'success' : 'warning')}</p><strong class="ticket-amount">${money(f.amount)}</strong>
       ${f.duration_minutes != null ? `<p class="ticket-note">Thời gian gửi: ${f.duration_minutes} phút</p>` : ''}
       ${f.message ? `<p class="ticket-note">${esc(f.message)}</p>` : ''}${receiptHTML}
+      ${t.corrections && canWrite() ? correctionMarkup(t, f) : ''}
+      ${readyToDepart ? '<button type="button" id="ticket-depart" class="btn btn-primary no-print">Xác nhận xe đã ra</button><p id="departure-error" role="alert"></p><button type="button" id="departure-refresh" class="btn btn-soft" hidden>Tải lại vé</button>' : ''}
       ${
-        f.payable && canWrite()
+        !pending && f.payable && canWrite()
           ? `<form id="ticket-payment-form" class="no-print">
         <div class="form-row vertical"><label>Hình thức thu<select id="payment-method"><option value="cash" ${data.mb_auto_enabled && f.amount > 0 ? '' : 'selected'}>Tiền mặt</option><option value="mb" ${data.mb_auto_enabled && f.amount > 0 ? 'selected' : ''}>MB tự động</option><option value="transfer">Chuyển khoản · xác nhận thủ công</option></select></label>
         <label id="payment-cash-label">Tiền khách đưa (đ)<input id="payment-received" type="number" min="${f.amount}" step="1" value="${f.amount}" required /></label></div>
@@ -315,7 +345,38 @@ async function openTicketPass(id) {
       document.body.classList.add('printing-ticket');
       window.print();
     });
-    if (f.payable && canWrite()) bindPayment(t.ticket_id, f, generation);
+    if (t.corrections && canWrite()) bindCorrections(t, f);
+    if (!pending && f.payable && canWrite()) bindPayment(t.ticket_id, f, generation);
+    if (readyToDepart) {
+      const depart = $('#ticket-depart');
+      $('#departure-refresh').addEventListener('click', () => openTicketPass(id));
+      depart.addEventListener('click', async () => {
+        if (depart.disabled || generation !== ticketPassGeneration) return;
+        depart.disabled = true;
+        try {
+          await api('/tickets/' + encodeURIComponent(id) + '/departure', {
+            method: 'POST',
+            body: new URLSearchParams({ revision: String(t.corrections?.revision || 0) }),
+          });
+          if (generation !== ticketPassGeneration) return;
+          toast(
+            t.uses_rfid
+              ? 'Đã đóng lượt gửi. Có thể cấp lại thẻ RFID.'
+              : 'Đã xác nhận xe ra khỏi bãi.',
+          );
+          await openTicketPass(id);
+        } catch (error) {
+          if (generation !== ticketPassGeneration) return;
+          if (error.uncertainWrite) {
+            await openTicketPass(id);
+            return;
+          }
+          $('#departure-error').textContent = error.message;
+          $('#departure-refresh').hidden = false;
+          depart.disabled = false;
+        }
+      });
+    }
   } catch (error) {
     if (generation !== ticketPassGeneration || error.name === 'AbortError') return;
     content.innerHTML = `<p role="alert">${esc(error.message)}</p><button class="btn btn-soft" id="ticket-retry">Thử lại</button>`;
@@ -383,7 +444,10 @@ function bindPayment(id, finance, generation) {
       toast('Đã ghi nhận thu tiền.');
       if (generation === ticketPassGeneration) await openTicketPass(id);
     } catch (error) {
-      if (generation === ticketPassGeneration) {
+      if (generation === ticketPassGeneration && error.uncertainWrite) {
+        toast('Đang kiểm tra lại vé và phiếu thu sau khi gián đoạn.');
+        await openTicketPass(id);
+      } else if (generation === ticketPassGeneration) {
         $('#payment-error').textContent = error.message;
         $('#payment-error').hidden = false;
       }

@@ -137,7 +137,7 @@ function bindMBTransfer(ticketId, generation) {
     const pendingOrder = order.status === 'pending';
     if (pendingOrder)
       $('#mb-qr-display').innerHTML =
-        `<img class="mb-transfer-qr" src="${esc(order.qr_image)}" alt="QR chuyển khoản MB" /><p class="ticket-note">QR chuyển khoản MB · ${money(order.amount)}</p>`;
+        `<strong>QR thanh toán MB · ${money(order.amount)}</strong><img class="mb-transfer-qr" src="${esc(order.qr_image)}" alt="QR chuyển khoản MB" />`;
     content.innerHTML = `
       <dl class="ticket-facts"><div><dt>Ngân hàng</dt><dd>MB</dd></div><div><dt>Tài khoản nhận</dt><dd>${esc(order.account_no)}</dd></div><div><dt>Người nhận</dt><dd>${esc(order.account_name)}</dd></div><div><dt>Số tiền</dt><dd>${money(order.amount)}</dd></div><div><dt>Nội dung</dt><dd class="mb-code">${esc(order.code)}</dd></div><div><dt>Hạn mã</dt><dd>${formatTime(order.expires_at)}</dd></div></dl>
       ${!pendingOrder ? '<p class="ticket-note">Mã đã hết hạn hoặc đã dừng. Nếu khách đã chuyển, kiểm tra giao dịch trước khi tạo mã mới.</p>' : ''}

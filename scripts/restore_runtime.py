@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import tempfile
 from contextlib import closing
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -97,6 +97,46 @@ def _reject_links(path: Path) -> None:
             raise ValueError("Restore destination cannot contain symbolic links or junctions")
 
 
+def _relocate_ticket_images(staged_db, old_root, uploads_dir, members):
+    """Rebind archived image references on the staged database before installing it."""
+    if not isinstance(old_root, str) or not old_root or not members:
+        return
+    source_path = PureWindowsPath if PureWindowsPath(old_root).drive else PurePosixPath
+    source_root = source_path(old_root)
+    if not source_root.is_absolute() or source_root == source_path(str(uploads_dir)):
+        return
+    replacements = {}
+    for member in members:
+        relative = PurePosixPath(member).relative_to("runtime/uploads")
+        replacements[source_root.joinpath(*relative.parts)] = str(
+            uploads_dir.joinpath(*relative.parts)
+        )
+
+    def moved_image(value):
+        return replacements.get(source_path(value)) if isinstance(value, str) else None
+
+    with closing(sqlite3.connect(staged_db)) as conn, conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.create_function("moved_image", 1, moved_image, deterministic=True)
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(parking_logs)")}
+        attempts = {r[1] for r in conn.execute("PRAGMA table_info(rejected_exit_attempts)")}
+        for suffix in ("image_path", "detected_path", "plate_path"):
+            for direction in ("entry", "exit"):
+                column = f"{direction}_{suffix}"
+                if column in columns:
+                    conn.execute(f"""UPDATE parking_logs SET {column}=moved_image({column})
+                        WHERE moved_image({column}) IS NOT NULL""")
+            if "snapshot_json" in attempts:
+                key = f"$.exit_{suffix}"
+                conn.execute(
+                    """UPDATE rejected_exit_attempts SET snapshot_json=json_set(
+                    snapshot_json, :key, moved_image(json_extract(snapshot_json,:key)))
+                    WHERE json_valid(snapshot_json)
+                    AND moved_image(json_extract(snapshot_json,:key)) IS NOT NULL""",
+                    {"key": key},
+                )
+
+
 def restore_runtime_backup(
     archive_path: Path,
     *,
@@ -156,6 +196,8 @@ def restore_runtime_backup(
                         raise ValueError("Backup member conflicts with an existing directory")
                     target.unlink()  # Only the private staged copy is changed.
                 _write_member(archive, member, target)
+            old_root = json.loads(archive.read("manifest.json")).get("uploads_dir")
+            _relocate_ticket_images(staged_db, old_root, uploads_dir, members)
             moved_db = moved_uploads = installed_db = installed_uploads = False
             try:
                 if db_path.exists():
