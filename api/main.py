@@ -768,8 +768,10 @@ def vehicle_exit(
     ocr = processed.ocr
     ocr_review_required = bool(ocr.get("review_required"))
     if automatic_rfid:
-        if not processed.plate_text or ocr.get("is_usable") is not True or (
-            ocr.get("ambiguous") or ocr.get("ocr_disagreement") or ocr.get("ai_error")
+        if (
+            not processed.plate_text
+            or ocr.get("is_usable") is not True
+            or (ocr.get("ambiguous") or ocr.get("ocr_disagreement") or ocr.get("ai_error"))
         ):
             raise HTTPException(
                 status_code=409, detail="Chưa đọc chắc biển số xe ra. Hãy đối chiếu ảnh."

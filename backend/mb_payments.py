@@ -22,7 +22,9 @@ def init_schema(conn):
         account_no TEXT NOT NULL DEFAULT '', account_name TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1)""")
     conn.execute("INSERT OR IGNORE INTO mb_settings(id) VALUES(1)")
     if "manual_account_no" not in {r[1] for r in conn.execute("PRAGMA table_info(mb_settings)")}:
-        conn.execute("ALTER TABLE mb_settings ADD COLUMN manual_account_no TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "ALTER TABLE mb_settings ADD COLUMN manual_account_no TEXT NOT NULL DEFAULT ''"
+        )
     conn.execute("""CREATE TABLE IF NOT EXISTS mb_orders (
         code TEXT PRIMARY KEY,ticket_id TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>0),
         account_no TEXT NOT NULL,account_name TEXT NOT NULL,quote_id TEXT NOT NULL,
