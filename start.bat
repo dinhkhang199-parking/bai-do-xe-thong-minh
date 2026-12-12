@@ -16,6 +16,7 @@ if not defined PY (
     pause
     exit /b 1
 )
+if exist ".mb_bridge.json" %PY% scripts\start_mb_bridge.py
 %PY% scripts\serve.py --open-browser
 if errorlevel 1 pause
 endlocal

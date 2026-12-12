@@ -5,6 +5,28 @@ import pytest
 from scripts.serve import prepare_demo_environment
 
 
+def test_paired_display_port_serves_only_read_only_view(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api import customer_display
+    from backend.lane_display import LaneDisplay
+
+    screen = LaneDisplay()
+    key = tmp_path / "key"
+    screen.configure("http://127.0.0.1:9002", key)
+    token = screen.token
+    screen.configure(screen.url, key)
+    assert screen.token == token
+    monkeypatch.setattr(customer_display, "display", screen)
+    client = TestClient(customer_display.app)
+    assert client.get("/state").status_code == 403
+    headers = {"Authorization": "Bearer " + token}
+    result = client.get("/state", headers=headers)
+    assert result.json() == {"state": "idle"} and result.headers["cache-control"] == "no-store"
+    assert client.get("/lane-display/pair", headers=headers).status_code == 404
+    assert client.post("/tickets/example/payment", headers=headers).status_code == 404
+
+
 def test_demo_rejects_existing_non_demo_runtime(tmp_path):
     path = tmp_path / "parking_system.db"
     path.write_bytes(b"operational-sentinel")

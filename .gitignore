@@ -12,6 +12,7 @@ node_modules/
 .env
 .mb_bridge.json
 .mb_bridge_token
+.lane-display-key
 runtime_data/mb_worker/
 *.db
 *.sqlite

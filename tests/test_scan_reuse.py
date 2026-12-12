@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import api.main as api_main
-from backend import parking_service, scan_cache
+from backend import billing, parking_service, scan_cache
 from backend.app_service import ProcessedPlate
 from backend.auth import AuthUser
 from backend.db import init_db
@@ -63,6 +63,45 @@ def test_confirm_reuses_exact_scan_without_a_second_ocr_call(context):
     )
     assert entered.status_code == 201
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("reading", "uid", "usable", "status", "ticket_status"),
+    [
+        ("59-B1 123.45", "000A", True, 200, "EXIT_APPROVED"),
+        ("59-B1 123.46", "000A", True, 200, "NEEDS_REVIEW"),
+        ("59-B1 123.45", "000B", True, 409, "IN_PARKING"),
+        ("59-B1 123.45", "000A", False, 409, "IN_PARKING"),
+    ],
+)
+def test_automatic_rfid_exit_checks_saved_scan_and_ticket(
+    context, monkeypatch, reading, uid, usable, status, ticket_status
+):
+    client, _, tmp = context
+    db = tmp / "scan.db"
+    tariff = next(t for t in billing.get_tariffs(db) if t["vehicle_type"] == "motorcycle")
+    billing.set_tariff(
+        "motorcycle", {**tariff, "enabled": True}, AuthUser(username="admin", role="admin"), db
+    )
+    ticket = parking_service.vehicle_entry("59-B1 123.45", rfid_uid="000A")["ticket_id"]
+    photo = tmp / "out.png"
+    photo.write_bytes(image_bytes())
+    ocr = {
+        "text": reading,
+        "ocr_engine": "openai-vision",
+        "review_required": True,
+        "is_usable": usable,
+        "ai_status": "analyzed",
+        "ai_analysis": {"readable": usable, "plate_count": 1, "uncertain_characters": []},
+    }
+    token = scan_cache.remember(photo, ACTOR.username, ProcessedPlate(ocr, reading))
+    response = client.post(
+        "/vehicle/exit/rfid",
+        data={"ticket_id": ticket, "rfid_uid": uid, "scan_token": token},
+        files={"file": (photo.name, photo.read_bytes(), "image/png")},
+    )
+    assert response.status_code == status
+    assert parking_service.lookup_rfid_ticket("000A")["status"] == ticket_status
 
 
 def test_scan_token_is_bound_to_user_and_file(context):

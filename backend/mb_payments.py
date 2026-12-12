@@ -21,6 +21,8 @@ def init_schema(conn):
         id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
         account_no TEXT NOT NULL DEFAULT '', account_name TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1)""")
     conn.execute("INSERT OR IGNORE INTO mb_settings(id) VALUES(1)")
+    if "manual_account_no" not in {r[1] for r in conn.execute("PRAGMA table_info(mb_settings)")}:
+        conn.execute("ALTER TABLE mb_settings ADD COLUMN manual_account_no TEXT NOT NULL DEFAULT ''")
     conn.execute("""CREATE TABLE IF NOT EXISTS mb_orders (
         code TEXT PRIMARY KEY,ticket_id TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>0),
         account_no TEXT NOT NULL,account_name TEXT NOT NULL,quote_id TEXT NOT NULL,
@@ -106,6 +108,22 @@ def save_settings(account_no, enabled, revision, actor, worker=None):
             "MB",
             {"enabled": enabled, "account_last4": account_no[-4:]},
         )
+    return settings()
+
+
+def save_manual_receiver(account_no, revision, actor):
+    if actor.role != "admin":
+        raise billing.BillingError("Chỉ quản trị viên được chọn tài khoản nhận phí.", 403)
+    if account_no and not re.fullmatch(r"[0-9]{6,24}", account_no):
+        raise billing.BillingError("Số tài khoản MB phải gồm 6 đến 24 chữ số.", 400)
+    with billing.transaction() as conn:
+        changed = conn.execute(
+            "UPDATE mb_settings SET manual_account_no=?,revision=revision+1 WHERE id=1 AND revision=?",
+            (account_no, revision),
+        )
+        if not changed.rowcount:
+            raise billing.BillingError("Cấu hình vừa thay đổi. Nạp lại trước khi lưu.")
+        billing._audit(conn, actor, "mb.manual_receiver", "MB", {"account_last4": account_no[-4:]})
     return settings()
 
 

@@ -79,6 +79,40 @@ def tx(request, **changes):
     }
 
 
+def test_customer_screen_tracks_exact_bank_order_and_receipt(context, tmp_path):
+    from backend.lane_display import LaneDisplay
+
+    screen = LaneDisplay()
+    screen.configure("http://127.0.0.1:9002", tmp_path / "key")
+    tid, original = order(context)
+    with sqlite3.connect(context[0]) as conn:
+        conn.execute("UPDATE parking_logs SET status='EXIT_APPROVED' WHERE ticket_id=?", (tid,))
+    shown = screen.select(tid, OPERATOR)
+    assert not shown["demo"] and shown["qr_image"] == original["qr_image"]
+    assert shown["amount"] == original["amount"]
+    with pytest.raises(billing.BillingError):
+        screen.simulate(tid, shown["code"], OPERATOR)
+    assert screen.snapshot()["state"] == "pending"
+    context[2].append(tx(original))
+    assert mb.reconcile(tid, OPERATOR, context[3])["matched"]
+    assert screen.snapshot() == {"state": "paid", "amount": original["amount"], "demo": False}
+    context[1][0] += timedelta(seconds=9)
+    assert screen.snapshot() == {"state": "idle"}
+
+
+def test_expired_order_hidden_from_phone(context, tmp_path):
+    from backend.lane_display import LaneDisplay
+
+    screen = LaneDisplay()
+    screen.configure("http://127.0.0.1:9002", tmp_path / "key")
+    tid, _ = order(context)
+    with sqlite3.connect(context[0]) as conn:
+        conn.execute("UPDATE parking_logs SET status='EXIT_APPROVED' WHERE ticket_id=?", (tid,))
+    assert screen.select(tid, OPERATOR)["state"] == "pending"
+    context[1][0] += timedelta(minutes=16)
+    assert screen.snapshot() == {"state": "idle"}
+
+
 def test_monitor_uses_fast_pending_checks_and_backs_off_on_bank_errors(context):
     monitor = MBMonitor(worker=context[3])
     assert monitor.run_once()["state"] == "idle"
@@ -436,6 +470,48 @@ def test_manual_qr_works_with_saved_receiver_while_auto_integration_is_off(conte
         assert conn.execute("SELECT count(*) FROM mb_orders").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM parking_payments").fetchone()[0] == 0
     assert not mb.settings()["enabled"]
+
+
+def test_manual_receiver_on_ticket_without_bank_session(context, monkeypatch):
+    tid, _ = order(context)
+    cleared = mb.save_settings("", False, mb.settings()["revision"], ADMIN)
+
+    def no_bank(*args, **kwargs):
+        pytest.fail("Showing a manual transfer QR must work offline")
+
+    monkeypatch.setattr(mb, "call_worker", no_bank)
+    client = TestClient(api_main.app)
+    receiver = {"account_no": ACCOUNT, "revision": cleared["revision"]}
+    route = f"/tickets/{tid}/pass"
+    api_main.app.dependency_overrides[api_main.require_bearer_user] = lambda: OPERATOR
+    try:
+        assert client.get(route).json()["manual_transfer_qr"] is None
+        assert client.put("/mb/manual-receiver", json=receiver).status_code == 403
+        api_main.app.dependency_overrides[api_main.require_bearer_user] = lambda: ADMIN
+        saved = client.put("/mb/manual-receiver", json=receiver).json()["settings"]
+        assert saved["manual_account_no"] == ACCOUNT
+        assert not saved["account_no"] and not saved["enabled"]
+        assert client.put("/mb/manual-receiver", json=receiver).status_code == 409
+        invalid = client.put("/mb/manual-receiver", json={**receiver, "account_no": "abc"})
+        assert invalid.status_code == 422
+        api_main.app.dependency_overrides[api_main.require_bearer_user] = lambda: OPERATOR
+        ticket = client.get(route).json()
+        qr, quote = ticket["manual_transfer_qr"], ticket["finance"]
+        assert qr["reference"] == "QR" + quote["quote_id"][:16].upper()
+        assert qr["qr_image"] == mb.transfer_qr(ACCOUNT, quote["amount"], qr["reference"])[1]
+        assert qr["qr_image"] != ticket["qr_image"] and quote["state"] == "unpaid"
+        assert mb.get_order(tid)["status"] == "cancelled"
+        api_main.app.dependency_overrides[api_main.require_bearer_user] = lambda: VIEWER
+        assert client.get(route).json()["manual_transfer_qr"] is None
+        billing.record_payment(
+            tid, quote["amount"], quote["quote_id"], "transfer", quote["amount"], OPERATOR
+        )
+        api_main.app.dependency_overrides[api_main.require_bearer_user] = lambda: OPERATOR
+        settled = client.get(route).json()
+        assert settled["manual_transfer_qr"] is None
+        assert settled["finance"]["receipt"]["verification"] == "manual"
+    finally:
+        api_main.app.dependency_overrides.clear()
 
 
 def test_manual_qr_cannot_be_mistaken_for_a_ticket_order(context):

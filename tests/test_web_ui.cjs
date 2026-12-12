@@ -1420,6 +1420,159 @@ test('review photos load with bearer authentication and release blob URLs on nav
   assert.equal(ui.revoked.length, 2);
 });
 
+function readerSwipe(ui, value) {
+  const reader = ui.get('#entry-camera-reader');
+  reader.value = value;
+  return reader.listeners.keydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
+}
+
+test('RFID capture preserves digits from the Windows Vietnamese layout and ignores empty Enter', async () => {
+  const { ui, upload, video } = cameraFixture('entry', {}, { Event });
+  const reader = ui.get('#entry-camera-reader');
+  reader.selectionStart = reader.selectionEnd = 0;
+  reader.dispatchEvent = (event) => assert.equal(event.type, 'input');
+  reader.setRangeText = (digit, start, end, mode) => {
+    assert.equal(mode, 'end');
+    reader.value = reader.value.slice(0, start) + digit + reader.value.slice(end);
+    reader.selectionStart = reader.selectionEnd = start + 1;
+  };
+  video.requestVideoFrameCallback = (callback) => setImmediate(callback);
+  await ui.get('#entry-camera-open').click();
+  await readerSwipe(ui, '');
+  assert.equal(ui.get('#entry-camera-reader-status').textContent, '');
+  for (const [digit, key] of Array.from('đăâêô\u0300\u0309\u0303\u0301\u0323').entries()) {
+    let prevented = false;
+    await reader.listeners.keydown({
+      key,
+      code: `Digit${digit}`,
+      preventDefault: () => (prevented = true),
+    });
+    assert.equal(prevented, true);
+  }
+  assert.equal(reader.value, '0123456789');
+  await readerSwipe(ui, reader.value);
+  assert.match(upload.getFile().name, /^camera-entry-.*\.jpg$/);
+  assert.equal(ui.get('#entry-rfid').value, '0123456789');
+  assert.equal(ui.get('#entry-rfid').readOnly, true);
+  await readerSwipe(ui, '');
+  assert.match(ui.get('#entry-camera-reader-status').textContent, /Đã giữ ảnh và thẻ/);
+});
+
+test('RFID capture pairs the first card and the new frame, ignoring another swipe during encoding or review', async () => {
+  const { ui, upload, canvas, video } = cameraFixture();
+  let encode, deliver;
+  video.requestVideoFrameCallback = (callback) => {
+    deliver = callback;
+    return 1;
+  };
+  canvas.toBlob = (callback) => {
+    encode = callback;
+  };
+  await ui.get('#entry-camera-open').click();
+  const first = readerSwipe(ui, '000A');
+  await readerSwipe(ui, '000B');
+  assert.equal(upload.isCapturing(), true);
+  assert.equal(upload.getFile(), null);
+  deliver();
+  await Promise.resolve();
+  encode(new Blob(['selected frame'], { type: 'image/jpeg' }));
+  await first;
+  assert.equal(ui.get('#entry-rfid').value, '000A');
+  assert.equal(ui.get('#entry-rfid').readOnly, true);
+  const photo = upload.getFile();
+  assert.equal(await photo.text(), 'selected frame');
+  await readerSwipe(ui, '000C');
+  ui.get('#entry-remove').click();
+  assert.equal(upload.getFile(), photo);
+  assert.equal(ui.get('#entry-rfid').value, '000A');
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.get('#entry-preview').hidden, false);
+  assert.equal(ui.get('#entry-camera-panel').hidden, false);
+});
+
+test('one exit swipe opens the saved camera, scans a fresh frame and submits the RFID checkout', async () => {
+  const ticket = { ticket_id: 'T1', status: 'IN_PARKING', plate_entry: '59-B1 123.45' };
+  const requests = [];
+  const { ui, video, stream } = cameraFixture(
+    'exit',
+    {},
+    {
+      enableAutomaticOCR: true,
+      localStorage: { getItem: (key) => (key === 'its_entry_station_camera' ? 'usb-1' : '') },
+      fetch: async (url, options) => {
+        requests.push({ url, options });
+        if (url.startsWith('/tickets/active'))
+          return { ok: true, json: async () => ({ items: [ticket] }) };
+        if (url.endsWith('/images/entry'))
+          return { ok: true, blob: async () => new Blob(['entry']) };
+        if (url === '/tickets/lookup-rfid') return { ok: true, json: async () => ({ ticket }) };
+        if (url === '/ocr')
+          return {
+            ok: true,
+            json: async () => ({
+              ocr: { text: ticket.plate_entry, is_usable: true },
+              scan_token: 'fresh',
+            }),
+          };
+        return {
+          ok: true,
+          json: async () => ({ result: { status: 'EXIT_APPROVED', fee_amount: 5000 } }),
+        };
+      },
+    },
+  );
+  video.requestVideoFrameCallback = (callback) => setImmediate(callback);
+  ui.state.view = 'exit';
+  await ui.RENDER.exit();
+  const input = ui.get('#exit-rfid');
+  input.value = '000A';
+  await input.listeners.keydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
+  assert.equal(video.srcObject, stream);
+  const scans = requests.filter(({ url }) => url === '/ocr');
+  assert.equal(scans.length, 1);
+  const photo = scans[0].options.body.get('file');
+  assert.match(photo.name, /^camera-exit-.*\.jpg$/);
+  const exits = requests.filter(({ url }) => url === '/vehicle/exit/rfid');
+  assert.equal(exits.length, 1);
+  const body = exits[0].options.body;
+  assert.equal(body.get('ticket_id'), ticket.ticket_id);
+  assert.equal(body.get('rfid_uid'), '000A');
+  assert.equal(body.get('scan_token'), 'fresh');
+  assert.equal(body.has('ai_review_confirmed'), false);
+  assert.equal(body.has('plate_text'), false);
+  assert.match(ui.get('#exit-result').innerHTML, /Thu tiền/);
+});
+
+for (const action of ['unplug', 'leave', 'reset', 'frozen', 'muted', 'bad UID']) {
+  test('RFID does not accept a stale or missing frame on ' + action, async () => {
+    const fixture = cameraFixture(),
+      { ui, upload, video, stream } = fixture;
+    let deliver, expire;
+    video.requestVideoFrameCallback = (callback) => {
+      deliver = callback;
+      return 1;
+    };
+    video.cancelVideoFrameCallback = () => {};
+    await ui.get('#entry-camera-open').click();
+    ui.context.setTimeout = (callback) => {
+      expire = callback;
+      return 42;
+    };
+    if (action === 'muted') stream.getVideoTracks()[0].muted = true;
+    const pending = readerSwipe(ui, action === 'bad UID' ? 'bad-uid' : '00B0');
+    if (action === 'unplug') stream.getVideoTracks()[0].listeners.ended();
+    if (action === 'leave') ui.previewCleanups.splice(0).forEach((fn) => fn());
+    if (action === 'reset') upload.reset();
+    if (action === 'frozen') expire();
+    else if (deliver) deliver();
+    await pending;
+    assert.equal(upload.getFile(), null);
+    assert.equal(ui.get('#entry-rfid').value, '');
+    assert.equal(ui.requests.length, 0);
+    assert.equal(fixture.drawn, null);
+  });
+}
+
 for (const prefix of ['entry', 'exit']) {
   test(`a delayed ${prefix} response preserves a newly selected photo and plate`, async () => {
     let release;
@@ -1607,8 +1760,8 @@ test('failed action restores the button so the user can retry', async () => {
   assert.equal(ui.get('#toast').textContent, 'Temporary failure');
 });
 
-function cameraFixture(prefix = 'entry', mediaOverride = {}) {
-  const ui = setup();
+function cameraFixture(prefix = 'entry', mediaOverride = {}, overrides = {}) {
+  const ui = setup({}, overrides);
   ui.get(`#${prefix}-drop`).closest = () => element();
   let stops = 0,
     requests = [],
@@ -1617,7 +1770,10 @@ function cameraFixture(prefix = 'entry', mediaOverride = {}) {
     stop() {
       stops++;
     },
-    addEventListener() {},
+    listeners: {},
+    addEventListener(name, listener) {
+      this.listeners[name] = listener;
+    },
     getSettings() {
       return { deviceId: 'usb-1' };
     },
@@ -1731,6 +1887,65 @@ test('switching camera releases the previous stream before requesting a device',
   assert.equal(fixture.requests[1].video.deviceId.exact, 'rear-2');
   ui.previewCleanups.splice(0).forEach((cleanup) => cleanup());
   assert.equal(fixture.stops, 2);
+});
+
+test('station remembers the selected source and requests only that source on the next visit', async () => {
+  const preferences = new Map();
+  const localStorage = {
+    getItem: (key) => preferences.get(key) || '',
+    setItem: (key, value) => preferences.set(key, value),
+    removeItem: (key) => preferences.delete(key),
+  };
+  const first = cameraFixture('entry', {}, { localStorage });
+  assert.equal(first.requests.length, 0);
+  await first.ui.get('#entry-camera-open').click();
+  const toggle = first.ui.get('#entry-camera-station');
+  toggle.checked = true;
+  toggle.listeners.change();
+  assert.equal(preferences.get('its_entry_station_camera'), 'usb-1');
+  first.ui.previewCleanups.splice(0).forEach((cleanup) => cleanup());
+
+  const next = cameraFixture('entry', {}, { localStorage });
+  await new Promise(setImmediate);
+  assert.equal(next.requests[0].video.deviceId.exact, 'usb-1');
+  assert.equal(next.ui.requests.length, 0);
+  next.ui.get('#entry-camera-station').checked = false;
+  next.ui.get('#entry-camera-station').listeners.change();
+  assert.equal(preferences.has('its_entry_station_camera'), false);
+  assert.equal(cameraFixture('entry', {}, { localStorage }).requests.length, 0);
+});
+
+test('unplugged station retries the saved device on hotplug and respects manual close', async () => {
+  const changes = new Map(),
+    attempts = [];
+  let connected = false;
+  const fixture = cameraFixture(
+    'entry',
+    {
+      addEventListener: (name, handler) => changes.set(name, handler),
+      removeEventListener: (name) => changes.delete(name),
+      async getUserMedia(constraints) {
+        attempts.push(constraints.video.deviceId.exact);
+        if (!connected) throw Object.assign(new Error(), { name: 'NotFoundError' });
+        return fixture.stream;
+      },
+    },
+    { localStorage: { getItem: (key) => (key === 'its_entry_station_camera' ? 'usb-1' : '') } },
+  );
+  await new Promise(setImmediate);
+  assert.match(fixture.ui.get('#entry-camera-message').textContent, /Đang chờ camera đã lưu/);
+  connected = true;
+  await changes.get('devicechange')();
+  assert.equal(fixture.video.srcObject, fixture.stream);
+  fixture.stream.getVideoTracks()[0].listeners.ended();
+  assert.equal(fixture.video.srcObject, null);
+  await changes.get('devicechange')();
+  fixture.ui.get('#entry-camera-close').click();
+  await changes.get('devicechange')();
+  assert.deepEqual(attempts, ['usb-1', 'usb-1', 'usb-1']);
+  assert.equal(fixture.ui.requests.length, 0);
+  fixture.ui.previewCleanups.splice(0).forEach((cleanup) => cleanup());
+  assert.equal(changes.size, 0);
 });
 
 for (const [name, message] of [

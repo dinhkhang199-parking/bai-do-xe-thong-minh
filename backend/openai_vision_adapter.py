@@ -90,7 +90,8 @@ VERIFY_PROMPT = PLATE_PROMPT + (
 
 FAST_PLATE_PROMPT = (
     "Đọc nguyên văn biển số xe, trả JSON đúng schema. Ảnh đầu là toàn cảnh; "
-    "ảnh sau chỉ phóng to cùng biển, không phải xe khác. Đếm biển vật lý trong toàn cảnh. "
+    "ảnh sau chỉ phóng to cùng biển, không phải xe khác. Luôn trả plate_visible "
+    "(true/false: có thấy biển không) và plate_count (số nguyên: số biển vật lý trong toàn cảnh). "
     "Đọc trái sang phải, hàng trên rồi hàng dưới. Giữ đúng B/8, O/0, I/1, S/5, Z/2; "
     "không đoán, không sửa ký tự để khớp mẫu. Chỉ readable=true khi đủ mọi ký tự và "
     "đúng một biển. Nếu mờ/che/lóa hoặc nhiều biển: readable=false, ghi image_issues "

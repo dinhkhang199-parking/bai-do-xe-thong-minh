@@ -2,6 +2,7 @@
 
 import argparse
 import importlib.util
+import ipaddress
 import json
 import os
 import secrets
@@ -81,6 +82,11 @@ def main():
         "--demo-dir", type=Path, help="New empty folder, or a folder previously created by --demo"
     )
     parser.add_argument("--port", type=int)
+    parser.add_argument(
+        "--display-host",
+        type=ipaddress.IPv4Address,
+        help="Local Wi-Fi IPv4 for the read-only customer screen (uses the next port)",
+    )
     parser.add_argument("--open-browser", action="store_true")
     parser.add_argument(
         "--check",
@@ -93,6 +99,21 @@ def main():
     port = args.port if args.port is not None else (8001 if args.demo else 8000)
     if not 1024 <= port <= 65535:
         parser.error("Port must be between 1024 and 65535")
+    if args.display_host and (
+        not args.display_host.is_private
+        or args.display_host.is_unspecified
+        or args.display_host.is_reserved
+        or port == 65535
+    ):
+        parser.error("--display-host needs a local IPv4 and an available following port")
+    if args.display_host:
+        try:
+            with socket.socket() as probe:
+                probe.bind((str(args.display_host), port + 1))
+        except OSError:
+            parser.error(
+                "Customer display address is unavailable. Check the laptop Wi-Fi IPv4 and the next port."
+            )
     required = ("fastapi", "uvicorn", "pandas", "numpy", "PIL", "multipart", "dotenv", "qrcode")
     missing = [name for name in required if importlib.util.find_spec(name) is None]
     if missing:
@@ -146,12 +167,33 @@ def main():
             flush=True,
         )
     url = f"http://127.0.0.1:{port}"
-    print(f"Bãi đỗ xe thông minh: {url}", flush=True)
+    print(f"Parking app: {url}", flush=True)
     if args.open_browser:
         threading.Thread(target=open_when_ready, args=(url,), daemon=True).start()
     import uvicorn
 
-    uvicorn.run("api.main:app", host="127.0.0.1", port=port)
+    if args.display_host:
+        from api.customer_display import app as customer_app
+        from api.main import app as operator_app
+        from backend.config import BASE_DIR
+        from backend.lane_display import display
+
+        async def dispatch(scope, receive, send):
+            # Use the bound socket, independent of any Host or forwarding headers.
+            customer = scope["type"] != "lifespan" and scope["server"][1] == port + 1
+            await (customer_app if customer else operator_app)(scope, receive, send)
+
+        with socket.socket() as operator_socket, socket.socket() as customer_socket:
+            operator_socket.bind(("127.0.0.1", port))
+            customer_socket.bind((str(args.display_host), port + 1))
+            display.configure(
+                f"http://{args.display_host}:{port + 1}", BASE_DIR / ".lane-display-key"
+            )
+            uvicorn.Server(uvicorn.Config(dispatch, proxy_headers=False)).run(
+                sockets=[operator_socket, customer_socket]
+            )
+    else:
+        uvicorn.run("api.main:app", host="127.0.0.1", port=port)
     return 0
 
 

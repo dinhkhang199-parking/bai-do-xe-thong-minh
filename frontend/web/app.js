@@ -1,4 +1,4 @@
-/* global correctionQueue, bindCameraCapture, bindQRLookup, closeQuickPaymentQR, closeTicketPass, initTicketTools, money, openTicketPass, qrLookupMarkup, renderMB, renderPayments, renderPricing, renderShiftHandover, ticketAction */
+/* global correctionQueue, bindCameraCapture, entryStationCamera, bindQRLookup, closeQuickPaymentQR, closeTicketPass, initTicketTools, money, openTicketPass, qrLookupMarkup, renderMB, renderPayments, renderPricing, renderShiftHandover, ticketAction */
 'use strict';
 
 const TOKEN_KEY = 'its_token';
@@ -181,7 +181,7 @@ async function api(path, opts = {}) {
   const signal = !opts.method || opts.method === 'GET' ? state.controller?.signal : undefined;
   const isVehicleWrite =
     opts.method === 'POST' &&
-    (['/vehicle/entry', '/vehicle/exit'].includes(path) ||
+    (['/vehicle/entry', '/vehicle/exit', '/vehicle/exit/rfid'].includes(path) ||
       /^\/tickets\/[^/]+\/payment$/.test(path));
   const uncertainWrite =
     opts.method &&
@@ -296,6 +296,7 @@ async function api(path, opts = {}) {
     const error = new Error(
       msg + (res.status >= 500 && reference ? ' Mã tra cứu: ' + reference : ''),
     );
+    error.status = res.status;
     error.uncertainWrite = !!uncertainWrite && res.status >= 500;
     throw error;
   }
@@ -447,7 +448,7 @@ function enterApp() {
   $('#login-view').hidden = true;
   $('#app-view').hidden = false;
   syncUserShell();
-  showView('dashboard');
+  showView(canWrite() && entryStationCamera() ? 'entry' : 'dashboard');
 }
 function syncUserShell() {
   $('#side-username').textContent = state.user.username;
@@ -523,6 +524,7 @@ async function showView(name) {
   previewCleanups.splice(0).forEach((cleanup) => cleanup());
   state.controller?.abort();
   state.controller = new AbortController();
+  if (state.view !== name) globalThis.scrollTo?.({ top: 0, behavior: 'instant' });
   state.view = name;
   const version = ++state.viewVersion;
   $('#view-title').textContent = VIEW_TITLES[name] || name;
@@ -626,8 +628,8 @@ const RENDER = {
         <section class="card details-card"><div class="card-heading"><h3>Thông tin vé</h3><span class="step-chip">02</span></div>
           <div class="form-row vertical"><label>Loại xe<select id="entry-vehicle-type"><option value="motorcycle">Xe máy</option><option value="car">Ô tô</option></select></label>${plateField('entry')}</div>
           <p class="field-help">${OFFLINE_DEMO ? 'Nhìn ảnh bên trái và nhập biển số để xác nhận.' : 'Ảnh được quét tự động. Kiểm tra biển số trên ảnh rồi xác nhận một lần.'}</p>
-          ${OFFLINE_DEMO ? '<label>Làn vào và khu đỗ (giả lập)<select id="entry-lane"></select></label><button type="button" class="text-btn" id="entry-lanes-refresh">Cập nhật chỗ trống</button><p id="entry-unassigned" class="field-help" role="status" hidden></p>' : ''}
-          <label>Thẻ RFID · tùy chọn<input id="entry-rfid" autocomplete="off" spellcheck="false" placeholder="Quét mã thẻ tại đây" /></label>
+          ${OFFLINE_DEMO ? '<div class="form-row vertical"><label>Làn vào và khu đỗ (giả lập)<select id="entry-lane"></select></label></div><button type="button" class="text-btn" id="entry-lanes-refresh">Cập nhật chỗ trống</button><p id="entry-unassigned" class="field-help" role="status" hidden></p>' : ''}
+          <div class="form-row vertical"><label>Thẻ RFID · tùy chọn<input id="entry-rfid" autocomplete="off" spellcheck="false" placeholder="Quét mã thẻ tại đây" /></label></div>
           <p class="field-help">Vé RFID cần biểu phí đang bật cho loại xe đã chọn. Để trống để cấp vé QR thông thường.</p>
           <p class="workflow-error" id="entry-error" role="alert" hidden></p>
           <button class="btn btn-primary btn-block" id="entry-submit" ${canWrite() ? '' : 'disabled'}>${icon('entry')}Xác nhận xe vào</button>
@@ -663,7 +665,7 @@ const RENDER = {
     const upload = bindUpload('entry', { autoScan: true });
     bindWorkflow('entry', upload);
     $('#entry-submit').addEventListener('click', async () => {
-      if (!canWrite() || state.workflowPending) return;
+      if (!canWrite() || state.workflowPending || upload.isCapturing()) return;
       $('#entry-result').innerHTML = '';
       $('#toast').hidden = true;
       if (upload.isScanning()) {
@@ -707,7 +709,46 @@ const RENDER = {
       const btn = $('#entry-submit'),
         version = state.viewVersion;
       await runWorkflow('entry', btn, 'Đang tạo vé…', async () => {
-        const data = await api('/vehicle/entry', { method: 'POST', body: fd });
+        const draft = workflowDrafts.entry;
+        async function checkUncertainCard() {
+          try {
+            const { ticket } = await api('/tickets/lookup-rfid', {
+              method: 'POST',
+              body: new URLSearchParams({ rfid_uid: uid }),
+            });
+            if (version !== state.viewVersion) return;
+            workflowError(
+              'entry',
+              'Thẻ đang gắn với vé ' +
+                ticket.ticket_id +
+                ' · ' +
+                ticket.plate_entry +
+                '. Kiểm tra Nhật ký rồi bấm Làm lại để sang xe tiếp theo.',
+            );
+          } catch (error) {
+            if (version !== state.viewVersion) return;
+            if (error.status !== 404) throw error;
+            draft.uncertainCameraWrite = false;
+            workflowError(
+              'entry',
+              'Chưa tìm thấy vé đang mở cho thẻ. Kiểm tra Nhật ký trước khi xác nhận lại.',
+            );
+          }
+        }
+        if (draft.cameraUid && draft.uncertainCameraWrite) return checkUncertainCard();
+        let data;
+        try {
+          data = await api('/vehicle/entry', { method: 'POST', body: fd });
+          if (draft.cameraUid && !data.result?.ticket_id) {
+            throw Object.assign(new Error('Chưa xác định được vé vừa ghi.'), {
+              uncertainWrite: true,
+            });
+          }
+        } catch (error) {
+          if (!draft.cameraUid || !error.uncertainWrite) throw error;
+          draft.uncertainCameraWrite = true;
+          return checkUncertainCard();
+        }
         if (version !== state.viewVersion) return;
         const r = data.result || {};
         $('#entry-result').innerHTML =
@@ -720,12 +761,14 @@ const RENDER = {
           $('#entry-plate').value.trim() === submittedPlate &&
           ($('#entry-vehicle-type').value || 'motorcycle') === submittedType
         ) {
+          const fromReader = !!draft.cameraUid;
           upload.reset();
           $('#entry-plate').value = '';
           workflowDrafts.entry.plate = '';
           $('#entry-rfid').value = '';
           workflowDrafts.entry.uid = '';
-          $('#entry-drop').focus();
+          if (fromReader && !$('#entry-camera-panel').hidden) $('#entry-camera-reader').focus();
+          else $('#entry-drop').focus();
         }
       });
     });
@@ -741,7 +784,7 @@ const RENDER = {
         <section class="card upload-card"><div class="card-heading"><h3>Ảnh biển số xe ra</h3><span class="step-chip">01</span></div>
           <div id="exit-photo-pair"><figure id="exit-entry-photo" hidden><img id="exit-entry-image" alt="Ảnh biển số xe lúc vào" hidden /><figcaption id="exit-entry-caption"></figcaption></figure><div>${uploadMarkup('exit')}</div></div></section>
         <section class="card details-card"><div class="card-heading"><h3>Đối chiếu vé</h3><span class="step-chip">02</span></div>
-          <div class="form-row"><label>Tra thẻ RFID<input id="exit-rfid" autocomplete="off" spellcheck="false" placeholder="Quét thẻ rồi nhấn Enter" /></label><button type="button" class="btn btn-soft" id="exit-rfid-find">Tra thẻ</button></div>
+          <div class="form-row"><label>Quẹt thẻ để đối chiếu<input id="exit-rfid" autocomplete="off" spellcheck="false" placeholder="Quẹt thẻ RFID (Enter)" /></label><button type="button" class="btn btn-soft" id="exit-rfid-find">Tra thẻ</button></div>
           <p id="exit-rfid-status" class="ticket-search-status" role="status"></p>
           <button type="button" class="btn btn-soft" id="exit-rfid-clear" hidden>Xóa thẻ vừa quét và tìm vé khác</button>
           <fieldset id="exit-other-lookups" class="ticket-lookups">
@@ -770,7 +813,30 @@ const RENDER = {
         </section>
       </div><div id="exit-result" class="operation-result" role="status"></div>`;
     const ticketSearch = bindLiveTicketSearch({ ...active, items });
-    const card = bindExitCard(ticketSearch);
+    const card = bindExitCard(ticketSearch, async (current) => {
+      if (OFFLINE_DEMO || !canWrite() || upload.getFile() || $('#exit-plate').value.trim()) return;
+      const status = $('#exit-rfid-status');
+      status.textContent = 'Đang chụp biển số xe ra…';
+      const scan = await upload.captureExit(current);
+      if (!current()) return;
+      if (!upload.getFile()) {
+        status.textContent = 'Chưa chụp được ảnh xe ra. Mở camera, hướng vào biển số rồi quẹt lại.';
+        return;
+      }
+      if (
+        !scan?.token ||
+        scan.ocr.is_usable !== true ||
+        scan.ocr.ambiguous ||
+        scan.ocr.ocr_disagreement ||
+        $('#exit-plate').value.trim() !== (scan.ocr.text || '').trim()
+      ) {
+        status.textContent =
+          'Chưa đọc chắc biển số. Đối chiếu ảnh và xác nhận thủ công hoặc chụp lại.';
+        return;
+      }
+      status.textContent = 'Đang đối chiếu biển số với vé RFID…';
+      await submitExit(true);
+    });
     const reportButton = $('#lost-submit');
     if (reportButton) {
       let previousRequest, requestId;
@@ -818,8 +884,10 @@ const RENDER = {
       }
     });
     $('#exit-review-link').addEventListener('click', () => showView('review'));
-    $('#exit-submit').addEventListener('click', async () => {
-      if (!canWrite()) return;
+    $('#exit-submit').addEventListener('click', () => submitExit());
+    if (canWrite() && entryStationCamera()) $('#exit-rfid').focus({ preventScroll: true });
+    async function submitExit(automatic = false) {
+      if (!canWrite() || (!automatic && card.isAutoChecking())) return;
       if (upload.isScanning()) {
         workflowError(
           'exit',
@@ -873,14 +941,21 @@ const RENDER = {
       if (uid) fd.append('rfid_uid', uid);
       fd.append('file', f);
       const cachedScan = upload.getScan();
-      fd.append('ai_review_confirmed', 'true');
+      if (automatic) {
+        if (!cachedScan?.token) return;
+      } else {
+        fd.append('ai_review_confirmed', 'true');
+        if (!cachedScan?.token) fd.append('manual_only', 'true');
+        fd.append('plate_text', submittedPlate);
+      }
       if (cachedScan?.token) fd.append('scan_token', cachedScan.token);
-      else fd.append('manual_only', 'true');
-      if ($('#exit-plate').value.trim()) fd.append('plate_text', $('#exit-plate').value.trim());
       const btn = $('#exit-submit'),
         version = state.viewVersion;
       await runWorkflow('exit', btn, 'Đang đối chiếu…', async () => {
-        const data = await api('/vehicle/exit', { method: 'POST', body: fd });
+        const data = await api(automatic ? '/vehicle/exit/rfid' : '/vehicle/exit', {
+          method: 'POST',
+          body: fd,
+        });
         if (version !== state.viewVersion) return;
         const r = data.result || {};
         const needsReview = r.status === 'NEEDS_REVIEW';
@@ -901,7 +976,7 @@ const RENDER = {
           $('#exit-plate').value.trim() === submittedPlate &&
           card.value() === uid &&
           $('#exit-ticket').value === tid;
-        if (sameDraft) upload.reset();
+        if (sameDraft) upload.reset(automatic);
         if (sameDraft) {
           card.clear();
           $('#exit-ticket').value = '';
@@ -915,7 +990,7 @@ const RENDER = {
         if (sameDraft)
           $(needsReview ? '#exit-open-review' : '#exit-result [data-ticket-pass]').focus();
       });
-    });
+    }
   },
 
   async review() {
@@ -1336,13 +1411,32 @@ function bindLostDecisions() {
   });
 }
 
-function bindExitCard(search) {
+function preserveRfidDigit(input, event) {
+  // The Windows Vietnamese layout emits letters and tone marks on the number row.
+  const digit = /^Digit([0-9])$/.exec(event.code)?.[1];
+  if (
+    digit === undefined ||
+    event.key.toLowerCase() !== 'đăâêô\u0300\u0309\u0303\u0301\u0323'[Number(digit)] ||
+    event.ctrlKey ||
+    event.altKey ||
+    event.metaKey ||
+    event.isComposing ||
+    input.readOnly
+  )
+    return;
+  event.preventDefault();
+  input.setRangeText(digit, input.selectionStart, input.selectionEnd, 'end');
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function bindExitCard(search, onSwipe) {
   const input = $('#exit-rfid'),
     status = $('#exit-rfid-status');
   const photo = $('#exit-entry-photo'),
     image = $('#exit-entry-image'),
     caption = $('#exit-entry-caption');
   let generation = 0,
+    autoChecking = false,
     selected = null,
     controller,
     photoUrl;
@@ -1362,10 +1456,11 @@ function bindExitCard(search) {
     workflowDrafts.exit.uid = input.value;
     $('#exit-other-lookups').disabled = !!value();
     $('#exit-rfid-clear').hidden = !value();
-    status.textContent = value() ? 'Nhấn Enter hoặc Tra thẻ để tìm lượt gửi.' : '';
+    status.textContent = value() ? 'Nhấn Enter để tra vé và chụp ảnh xe ra.' : '';
     search.unselect();
   }
-  async function lookup() {
+  async function lookup(automatic = false) {
+    if (autoChecking || state.workflowPending) return;
     edited();
     const uid = value(),
       version = generation;
@@ -1418,6 +1513,16 @@ function bindExitCard(search) {
       image.src = photoUrl;
       image.hidden = false;
       caption.textContent = 'Ảnh xe vào · ' + ticket.plate_entry;
+      if (automatic) {
+        autoChecking = input.readOnly = true;
+        try {
+          await onSwipe(current);
+        } finally {
+          autoChecking = input.readOnly = false;
+          if (!value() && !state.sessionExpired && state.view === 'exit')
+            input.focus({ preventScroll: true });
+        }
+      }
     } catch (error) {
       if (current() && error.name !== 'AbortError') {
         if (selected) caption.textContent = error.message;
@@ -1427,13 +1532,14 @@ function bindExitCard(search) {
   }
   input.addEventListener('input', edited);
   input.addEventListener('keydown', (event) => {
+    preserveRfidDigit(input, event);
     if (event.key === 'Enter' && !event.isComposing) {
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) return lookup();
+      if (!event.repeat) return lookup(true);
     }
   });
-  $('#exit-rfid-find').addEventListener('click', lookup);
+  $('#exit-rfid-find').addEventListener('click', () => lookup());
   $('#exit-rfid-clear').addEventListener('click', () => {
     input.value = '';
     edited();
@@ -1446,6 +1552,7 @@ function bindExitCard(search) {
   if (value()) edited();
   return {
     value,
+    isAutoChecking: () => autoChecking,
     hasEntryPhoto: () => !!photoUrl,
     matches: (id) => !!selected && selected.id === id && selected.uid === value(),
     clear: () => {
@@ -1514,8 +1621,10 @@ function uploadMarkup(prefix) {
     <input type="file" id="${prefix}-camera-native" accept="image/jpeg,image/png,image/webp" capture="environment" hidden />
     <div class="camera-panel" id="${prefix}-camera-panel" hidden>
       <label>Chọn camera<select id="${prefix}-camera-devices"><option value="">Camera mặc định</option></select></label>
+      ${prefix === 'entry' && canWrite() ? '<label class="station-choice"><input type="checkbox" id="entry-camera-station" />Dùng máy này làm trạm xe vào · tự mở lại camera đã chọn</label>' : ''}
       <div class="camera-feed"><video id="${prefix}-camera-video" autoplay muted playsinline></video><div class="camera-guide" aria-hidden="true"></div></div>
-      <p class="camera-message" id="${prefix}-camera-message" role="status"></p><p class="camera-tip">Đưa biển số vào khung, giữ máy đứng yên và tránh ánh sáng phản chiếu.</p>
+    <p class="camera-message" id="${prefix}-camera-message" role="status"></p><p class="camera-tip">Đưa biển số vào khung, giữ máy đứng yên và tránh ánh sáng phản chiếu.</p>
+      ${prefix === 'entry' && canWrite() ? '<label>Quẹt thẻ để chụp<input id="entry-camera-reader" type="text" autocomplete="off" spellcheck="false" placeholder="Đặt con trỏ ở đây rồi quẹt thẻ (Enter)" /></label><p class="camera-message" id="entry-camera-reader-status" role="status"></p>' : ''}
       <div class="camera-actions"><button type="button" class="btn btn-primary" id="${prefix}-camera-shutter" disabled>${icon('camera')}Chụp ảnh</button><button type="button" class="btn btn-soft" id="${prefix}-camera-close">Đóng camera</button></div>
     </div>
     <button type="button" class="btn btn-soft btn-block camera-scan" id="${prefix}-scan" hidden>${icon('search')}Quét biển số</button><div id="${prefix}-scan-result" class="camera-scan-result" role="status" hidden></div>`;
@@ -1656,6 +1765,11 @@ function bindUpload(prefix, options = {}) {
     scanData = null,
     scanning = false;
   const restoredScan = workflowDrafts[prefix].scanData;
+  const draft = workflowDrafts[prefix];
+  const reader = prefix === 'entry' && canWrite() ? $('#entry-camera-reader') : null;
+  const readerStatus = reader && $('#entry-camera-reader-status');
+  let captureVersion = 0,
+    readerPending = false;
   const automatic = options.autoScan === true && !OFFLINE_DEMO;
   $(`#${prefix}-plate`).value = workflowDrafts[prefix].plate;
   const scanLabel = `${icon('search')}${automatic ? 'Quét lại' : 'Quét biển số'}`;
@@ -1671,8 +1785,17 @@ function bindUpload(prefix, options = {}) {
     scanResult.innerHTML = '';
     delete scanResult.dataset.sessionError;
   };
-  const reset = () => {
-    camera.close();
+  const reset = (keepCamera = false) => {
+    captureVersion++;
+    readerPending = false;
+    if (!draft.cameraUid && !keepCamera) camera.suspend();
+    if (reader) {
+      delete draft.cameraUid;
+      delete draft.uncertainCameraWrite;
+      $('#entry-rfid').readOnly = false;
+      reader.value = '';
+      readerStatus.textContent = '';
+    }
     resetScan();
     scanButton.hidden = true;
     selectedFile = null;
@@ -1680,14 +1803,19 @@ function bindUpload(prefix, options = {}) {
     input.value = '';
     preview.innerHTML = '';
     meta.hidden = true;
-    drop.hidden = false;
+    drop.hidden = !$(`#${prefix}-camera-panel`).hidden;
     if (previewUrl) {
       URL.revokeObjectURL(previewUrl);
       previewUrl = '';
     }
+    if (reader) Promise.resolve().then(camera.reconnect);
   };
-  const select = (file, restoring = false) => {
+  const select = (file, { restoring = false, fromReader = false, deferScan = false } = {}) => {
     if (!file) return false;
+    if ((readerPending || draft.cameraUid) && !restoring && !fromReader) {
+      toast('Ảnh đang gắn với thẻ. Xác nhận hoặc bấm Làm lại trước khi đổi ảnh.', 'error');
+      return false;
+    }
     if (
       !/\.(jpe?g|png|webp)$/i.test(file.name) ||
       (file.type && !['image/jpeg', 'image/png', 'image/webp'].includes(file.type))
@@ -1706,7 +1834,7 @@ function bindUpload(prefix, options = {}) {
       );
       return false;
     }
-    camera.close();
+    if (!fromReader) camera.suspend();
     if (selectedFile && selectedFile !== file) {
       // A correction for the previous photo must not be submitted with another vehicle.
       $(`#${prefix}-plate`).value = '';
@@ -1718,6 +1846,7 @@ function bindUpload(prefix, options = {}) {
     previewUrl = URL.createObjectURL(file);
     $(`#${prefix}-error`).hidden = true;
     preview.innerHTML = `<img src="${esc(previewUrl)}" alt="Ảnh biển số đã chọn" />`;
+    preview.hidden = false;
     $(`#${prefix}-filename`).textContent = file.name;
     meta.hidden = false;
     drop.hidden = true;
@@ -1727,17 +1856,82 @@ function bindUpload(prefix, options = {}) {
       scanData = restoredScan;
       workflowDrafts[prefix].scanData = restoredScan;
       displayScan(restoredScan.ocr, false, '');
-    } else if (automatic && canWrite()) {
+    } else if (automatic && canWrite() && !deferScan) {
       scan();
     }
     return true;
   };
-  const camera = bindCameraCapture(prefix, select, (active) => {
-    drop.hidden = active || !!selectedFile;
-    preview.hidden = active;
-    meta.hidden = active || !selectedFile;
-    scanButton.hidden = OFFLINE_DEMO || active || !selectedFile;
-  });
+  const camera = bindCameraCapture(
+    prefix,
+    select,
+    (active) => {
+      drop.hidden = active || !!selectedFile;
+      preview.hidden = active && !draft.cameraUid;
+      meta.hidden = !selectedFile || (active && !draft.cameraUid);
+      scanButton.hidden = OFFLINE_DEMO || !selectedFile || (active && !draft.cameraUid);
+    },
+    () =>
+      !!reader &&
+      canWrite() &&
+      !state.sessionExpired &&
+      !selectedFile &&
+      !draft.uid &&
+      !draft.plate,
+  );
+  if (reader) {
+    $('#entry-rfid').readOnly = !!draft.cameraUid;
+    reader.addEventListener('keydown', async (event) => {
+      preserveRfidDigit(reader, event);
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const uid = reader.value.trim();
+      reader.value = '';
+      if (!uid || disposed || state.sessionExpired || !canWrite() || event.repeat) return;
+      if (
+        readerPending ||
+        selectedFile ||
+        state.workflowPending ||
+        $('#entry-rfid').value ||
+        $('#entry-plate').value
+      ) {
+        readerStatus.textContent =
+          'Đang có lượt xử lý. Xác nhận hoặc bấm Làm lại trước khi quẹt thẻ tiếp theo.';
+        return;
+      }
+      $('#entry-result').innerHTML = '';
+      $('#toast').hidden = true;
+      if (!/^[0-9a-f]{1,64}$/i.test(uid)) {
+        readerStatus.textContent = 'Mã thẻ không hợp lệ. Quẹt lại thẻ.';
+        return;
+      }
+      const version = ++captureVersion;
+      readerPending = true;
+      readerStatus.textContent = 'Đang lấy khung hình cho thẻ…';
+      try {
+        const file = await camera.frame(true);
+        if (disposed || version !== captureVersion || state.sessionExpired) return;
+        if ($('#entry-plate').value || $('#entry-rfid').value) {
+          readerStatus.textContent =
+            'Thông tin vé đã thay đổi trong lúc chụp. Kiểm tra lại rồi bấm Làm lại để quẹt thẻ.';
+          return;
+        }
+        if (!file || !select(file, { fromReader: true })) {
+          readerStatus.textContent =
+            'Chưa lấy được ảnh. Kiểm tra camera rồi quẹt lại. Chưa tạo vé.';
+          return;
+        }
+        draft.uid = draft.cameraUid = uid;
+        const card = $('#entry-rfid');
+        card.value = uid;
+        card.readOnly = true;
+        readerStatus.textContent =
+          'Đã giữ ảnh và thẻ của lượt này. Đối chiếu biển rồi bấm Xác nhận xe vào.';
+      } finally {
+        if (version === captureVersion) readerPending = false;
+      }
+    });
+  }
   cameraClosers.add(camera.close);
   function displayScan(ocr, apply, startedPlate) {
     const plate = (ocr.text || '').trim(),
@@ -1824,6 +2018,7 @@ function bindUpload(prefix, options = {}) {
       scanData = { file, ocr: data.ocr || {}, token: data.scan_token || '', at: Date.now() };
       workflowDrafts[prefix].scanData = scanData;
       displayScan(scanData.ocr, true, startedPlate);
+      return scanData;
     } catch (error) {
       if (
         !disposed &&
@@ -1861,7 +2056,11 @@ function bindUpload(prefix, options = {}) {
     drop.classList.remove('drag');
     select(e.dataTransfer.files[0]);
   });
-  $(`#${prefix}-remove`).addEventListener('click', reset);
+  $(`#${prefix}-remove`).addEventListener('click', () => {
+    if (draft.cameraUid || readerPending)
+      toast('Bấm Làm lại để bỏ cả ảnh và thẻ của lượt này.', 'error');
+    else reset();
+  });
   previewCleanups.push(() => {
     disposed = true;
     scanController?.abort();
@@ -1869,11 +2068,18 @@ function bindUpload(prefix, options = {}) {
     cameraClosers.delete(camera.close);
     if (previewUrl) URL.revokeObjectURL(previewUrl);
   });
-  if (workflowDrafts[prefix].file) select(workflowDrafts[prefix].file, true);
+  if (workflowDrafts[prefix].file) select(workflowDrafts[prefix].file, { restoring: true });
+  else if (reader) camera.reconnect();
   return {
+    async captureExit(current) {
+      const file = await camera.frameForExit();
+      if (disposed || !current() || selectedFile || $('#exit-plate').value.trim()) return;
+      if (select(file, { fromReader: true, deferScan: true })) return scan();
+    },
     getFile: () => selectedFile,
     getScan: () => (scanData && Date.now() - scanData.at < 540000 ? scanData : null),
     isScanning: () => scanning,
+    isCapturing: () => readerPending,
     reset,
   };
 }
@@ -1908,7 +2114,11 @@ function bindWorkflow(prefix, upload, resetSelection = () => {}) {
     remember();
     $(`#${prefix}-error`).hidden = true;
   });
-  if (prefix === 'entry') $('#entry-vehicle-type').addEventListener('change', remember);
+  if (prefix === 'entry') {
+    const card = $('#entry-rfid');
+    card.addEventListener('keydown', (event) => preserveRfidDigit(card, event));
+    $('#entry-vehicle-type').addEventListener('change', remember);
+  }
   previewCleanups.push(remember);
   $(`#${prefix}-reset`).addEventListener('click', () => {
     if (state.workflowPending) return;
@@ -1922,7 +2132,9 @@ function bindWorkflow(prefix, upload, resetSelection = () => {}) {
     $(`#${prefix}-result`).innerHTML = '';
     $(`#${prefix}-error`).hidden = true;
     resetSelection();
-    $(`#${prefix}-drop`).focus();
+    if (prefix === 'entry' && !$('#entry-camera-panel').hidden && $('#entry-camera-reader'))
+      $('#entry-camera-reader').focus();
+    else $(`#${prefix}-drop`).focus();
   });
   $(`#${prefix}-workflow`).addEventListener('keydown', (event) => {
     if (

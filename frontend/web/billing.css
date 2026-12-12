@@ -299,15 +299,37 @@
   max-width: 280px;
   background: white;
 }
-.mb-qr-display {
+.mb-qr-display,
+.manual-transfer-qr {
   display: none;
 }
-.ticket-dialog[data-payment-mode='mb'] .mb-qr-display {
+.ticket-dialog[data-payment-mode='mb'] .mb-qr-display,
+.ticket-dialog[data-payment-mode='transfer'] .manual-transfer-qr {
   display: block;
 }
 .mb-qr-display .mb-transfer-qr {
   margin-bottom: 6px;
 }
+.manual-transfer-qr {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.manual-transfer-qr .mb-transfer-qr {
+  margin: 12px auto;
+}
+.manual-transfer-qr p {
+  margin: 4px 0;
+  font-size: 14px;
+}
+.ticket-dialog:is([data-payment-mode='transfer'], [data-payment-mode='mb']) .ticket-lookup-note {
+  display: none;
+}
+.ticket-dialog[data-payment-mode='transfer'] .ticket-qr-label,
+.ticket-dialog[data-payment-mode='transfer'] .ticket-pass .ticket-qr-image,
+.ticket-dialog[data-payment-mode='transfer'] .ticket-pass .row-actions,
 .ticket-dialog[data-payment-mode='mb'] .ticket-qr-label,
 .ticket-dialog[data-payment-mode='mb'] .ticket-pass .ticket-qr-image,
 .ticket-dialog[data-payment-mode='mb'] .ticket-pass .row-actions {

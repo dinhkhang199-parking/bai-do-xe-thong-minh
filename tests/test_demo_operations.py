@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Barrier
 
 import pytest
@@ -45,6 +45,54 @@ def tariff():
         },
         ADMIN,
     )
+
+
+def test_customer_screen_follows_only_current_approved_fee(database, tmp_path):
+    from backend.lane_display import LaneDisplay
+
+    screen = LaneDisplay()
+    screen.configure("http://127.0.0.1:9002", tmp_path / ".lane-display-key")
+    tariff()
+    tid = parking.vehicle_entry(PLATE, lane_id="V1", rfid_uid="00A1")["ticket_id"]
+    with pytest.raises(billing.BillingError):
+        screen.select(tid, OP)
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            "UPDATE parking_logs SET entry_time=? WHERE ticket_id=?",
+            ((billing.now() - timedelta(minutes=2)).isoformat(), tid),
+        )
+    assert parking.vehicle_exit(tid, PLATE, rfid_uid="00A1")["status"] == "EXIT_APPROVED"
+    shown = screen.select(tid, OP)
+    assert (
+        shown["amount"] == 3000
+        and shown["demo"]
+        and shown["qr_image"].startswith("data:image/png;")
+    )
+    assert screen.select(tid, OP) == shown
+    with pytest.raises(billing.BillingError):
+        screen.select("another-ticket", OP)
+    screen.stop(tid, "stale-code")
+    assert screen.snapshot() == shown
+    screen.stop(tid, shown["code"])
+    assert screen.snapshot() == {"state": "idle"}
+    new = screen.select(tid, OP)
+    with pytest.raises(billing.BillingError):
+        screen.simulate(tid, shown["code"], OP)
+    for _ in range(2):
+        assert screen.simulate(tid, new["code"], OP) == {
+            "state": "paid",
+            "amount": 3000,
+            "demo": True,
+        }
+    assert available("V1") == 0 and parking.lookup_rfid_ticket("00A1")["ticket_id"] == tid
+    with sqlite3.connect(database) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM parking_payments WHERE ticket_id=?", (tid,)
+            ).fetchone()[0]
+            == 1
+        )
+    assert parking.confirm_departure(tid, OP)["success"] and available("V1") == 1
 
 
 def available(lane):

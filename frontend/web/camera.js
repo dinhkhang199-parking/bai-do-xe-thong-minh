@@ -1,9 +1,14 @@
 /* global esc */
-/* exported bindCameraCapture */
+/* exported bindCameraCapture, entryStationCamera */
 'use strict';
 
+const ENTRY_STATION_CAMERA = 'its_entry_station_camera';
+function entryStationCamera() {
+  return localStorage.getItem(ENTRY_STATION_CAMERA) || '';
+}
+
 // Camera frames enter the same validated image workflow as file uploads.
-function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
+function bindCameraCapture(prefix, onCapture, onActive = () => {}, canResume = () => true) {
   const get = (suffix) => document.querySelector(`#${prefix}-camera-${suffix}`);
   const open = get('open'),
     panel = get('panel'),
@@ -11,6 +16,11 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
   const shutter = get('shutter'),
     devices = get('devices'),
     message = get('message');
+  const station = prefix === 'entry' ? get('station') : null;
+  let preferred = station ? entryStationCamera() : '',
+    paused = false,
+    retry;
+  if (station) station.checked = !!preferred;
   let stream = null,
     generation = 0,
     disposed = false,
@@ -27,7 +37,8 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
     video.srcObject = null;
     shutter.disabled = true;
   }
-  function close() {
+  function suspend() {
+    clearTimeout(retry);
     generation++;
     pending = false;
     capturing = false;
@@ -37,13 +48,54 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
     devices.disabled = false;
     onActive(false);
   }
+  function close() {
+    paused = true;
+    suspend();
+  }
+  function reconnect() {
+    if (preferred && !paused && !disposed && !document.hidden && !stream && !pending && canResume())
+      return start(preferred);
+  }
+  function retryLater() {
+    clearTimeout(retry);
+    if (preferred && !paused && !disposed) retry = setTimeout(reconnect, 4000);
+  }
   function ready() {
-    if (!stream || pending || capturing || !video.videoWidth || !video.videoHeight) return;
+    if (!hasFrame() || pending || capturing) return;
     shutter.disabled = false;
-    tell(`Camera sẵn sàng · ${video.videoWidth} × ${video.videoHeight}`);
+    if (
+      prefix === 'entry' &&
+      canResume() &&
+      ([open, devices, station, document.body].includes(document.activeElement) ||
+        (preferred &&
+          ['entry-submit', 'entry-drop', 'entry-reset'].includes(document.activeElement?.id)) ||
+        document.activeElement?.dataset?.view === 'entry')
+    )
+      get('reader')?.focus({ preventScroll: true });
+    if (prefix === 'exit' && [open, devices].includes(document.activeElement))
+      document.querySelector('#exit-rfid')?.focus({ preventScroll: true });
+    const label = stream.getVideoTracks()[0]?.label;
+    const size = `${video.videoWidth} × ${video.videoHeight}`;
+    tell(
+      /camo/i.test(label || '')
+        ? `Đã mở ${label} · ${size}. Kiểm tra biển số trong khung. Nếu hình xám, mở Camo trên iPhone.`
+        : `Camera sẵn sàng · ${label ? label + ' · ' : ''}${size}`,
+    );
+  }
+  function hasFrame() {
+    const track = stream?.getVideoTracks()[0];
+    return (
+      track &&
+      track.readyState !== 'ended' &&
+      !track.muted &&
+      video.readyState >= 2 &&
+      video.videoWidth &&
+      video.videoHeight
+    );
   }
   async function start(deviceId = '') {
     if (disposed || pending) return;
+    clearTimeout(retry);
     const request = ++generation;
     stopStream();
     capturing = false;
@@ -80,15 +132,29 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
       }
       stream = acquired;
       video.srcObject = stream;
-      stream.getVideoTracks().forEach((track) =>
+      stream.getVideoTracks().forEach((track) => {
         track.addEventListener('ended', () => {
           if (stream !== acquired) return;
-          close();
+          suspend();
           panel.hidden = false;
           onActive(true);
-          tell('Camera đã ngắt kết nối. Kiểm tra thiết bị rồi mở lại.', true);
-        }),
-      );
+          tell(
+            preferred
+              ? 'Đã mất camera của trạm. Đang chờ kết nối lại…'
+              : 'Camera đã ngắt kết nối. Kiểm tra thiết bị rồi mở lại.',
+            true,
+          );
+          retryLater();
+        });
+        track.addEventListener('mute', () => {
+          if (stream !== acquired) return;
+          shutter.disabled = true;
+          tell('Camera tạm ngừng gửi hình. Kiểm tra lại hình trực tiếp.', true);
+        });
+        track.addEventListener('unmute', () => {
+          if (stream === acquired) ready();
+        });
+      });
       await video.play();
       if (disposed || request !== generation) {
         acquired.getTracks().forEach((track) => track.stop());
@@ -135,6 +201,19 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
         NotReadableError: 'Camera đang được ứng dụng khác sử dụng. Đóng ứng dụng đó rồi thử lại.',
         OverconstrainedError: 'Camera đã chọn không còn khả dụng. Chọn camera khác rồi thử lại.',
       };
+      if (
+        preferred &&
+        ['NotFoundError', 'NotReadableError', 'OverconstrainedError'].includes(error.name)
+      ) {
+        tell(
+          'Đang chờ camera đã lưu. Kiểm tra dây và mở Camo nếu dùng iPhone. Bỏ chọn chế độ trạm để đổi camera.',
+          true,
+        );
+        retryLater();
+        return;
+      }
+      // Only an explicit action should retry a denied permission.
+      if (error.name === 'NotAllowedError' || error.name === 'SecurityError') paused = true;
       tell(
         explanations[error.name] ||
           (error.name === 'Error'
@@ -144,9 +223,9 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
       );
     }
   }
-  async function capture() {
+  async function frame(fresh = false) {
     if (disposed || capturing || pending || !stream) return;
-    if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
+    if (!hasFrame()) {
       tell('Chờ camera hiện hình rồi chụp lại.', true);
       return;
     }
@@ -154,6 +233,23 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
     capturing = true;
     shutter.disabled = true;
     try {
+      if (fresh) {
+        if (!video.requestVideoFrameCallback)
+          throw new Error('Trình duyệt chưa hỗ trợ chờ khung hình mới. Hãy dùng Edge hoặc Chrome.');
+        await new Promise((resolve, reject) => {
+          const callback = video.requestVideoFrameCallback(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+          const timer = setTimeout(() => {
+            video.cancelVideoFrameCallback(callback);
+            reject(
+              new Error('Camera chưa gửi khung hình mới. Kiểm tra hình trực tiếp rồi quẹt lại.'),
+            );
+          }, 1500);
+        });
+        if (disposed || generation !== request || !hasFrame()) return;
+      }
       const canvas = document.createElement('canvas');
       const scale = Math.min(1, 2560 / Math.max(video.videoWidth, video.videoHeight));
       canvas.width = Math.round(video.videoWidth * scale);
@@ -162,23 +258,54 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
       if (!context) throw new Error('Không tạo được ảnh từ camera. Hãy thử chụp lại.');
       context.drawImage(video, 0, 0, canvas.width, canvas.height);
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
-      if (disposed || request !== generation) return;
+      if (disposed || request !== generation || (fresh && !hasFrame())) return;
       if (!blob) throw new Error('Camera chưa tạo được ảnh. Hãy thử chụp lại.');
-      const file = new File([blob], `camera-${prefix}-${Date.now()}.jpg`, { type: 'image/jpeg' });
-      if (onCapture(file) !== false) close();
+      return new File([blob], `camera-${prefix}-${Date.now()}.jpg`, { type: 'image/jpeg' });
     } catch (error) {
       if (!disposed && request === generation) tell(error.message, true);
     } finally {
       if (!disposed && request === generation) {
         capturing = false;
-        shutter.disabled = !stream || !video.videoWidth || !video.videoHeight;
+        shutter.disabled = !hasFrame();
       }
     }
   }
-  open.addEventListener('click', () => start());
+  open.addEventListener('click', () => {
+    paused = false;
+    return start(preferred);
+  });
+  station?.addEventListener('change', () => {
+    if (!station.checked) {
+      localStorage.removeItem(ENTRY_STATION_CAMERA);
+      preferred = '';
+      clearTimeout(retry);
+      if (!stream) close();
+      return;
+    }
+    const id = stream?.getVideoTracks()[0]?.getSettings().deviceId;
+    if (!id || !hasFrame() || pending) {
+      station.checked = false;
+      tell('Mở camera, chọn đúng nguồn và kiểm tra hình trước khi ghi nhớ trạm.', true);
+      return;
+    }
+    preferred = id;
+    localStorage.setItem(ENTRY_STATION_CAMERA, id);
+    paused = false;
+    ready();
+  });
   get('close').addEventListener('click', close);
-  shutter.addEventListener('click', capture);
-  devices.addEventListener('change', () => start(devices.value));
+  shutter.addEventListener('click', async () => {
+    const file = await frame();
+    if (file && onCapture(file) !== false) suspend();
+  });
+  devices.addEventListener('change', () => {
+    if (preferred && devices.value !== preferred) {
+      devices.value = preferred;
+      tell('Bỏ chọn chế độ trạm trước khi đổi camera.', true);
+      return;
+    }
+    return start(devices.value);
+  });
   video.addEventListener('loadeddata', ready);
   const native = get('native');
   get('phone').addEventListener('click', () => {
@@ -190,23 +317,37 @@ function bindCameraCapture(prefix, onCapture, onActive = () => {}) {
     native.value = '';
   });
   const visibility = () => {
-    if (document.hidden) close();
+    if (document.hidden) suspend();
+    else reconnect();
   };
-  const leave = () => close();
+  const leave = () => suspend();
   const escape = (event) => {
     if (event.key === 'Escape' && !panel.hidden) close();
   };
   document.addEventListener('visibilitychange', visibility);
   document.addEventListener('keydown', escape);
   globalThis.addEventListener?.('pagehide', leave);
+  globalThis.addEventListener?.('pageshow', reconnect);
+  if (station) globalThis.navigator?.mediaDevices?.addEventListener?.('devicechange', reconnect);
   return {
     close,
+    suspend,
+    frame,
+    async frameForExit() {
+      const saved = entryStationCamera();
+      if (!stream && saved) await start(saved);
+      return frame(true);
+    },
+    reconnect,
     dispose() {
       disposed = true;
       close();
       document.removeEventListener('visibilitychange', visibility);
       document.removeEventListener('keydown', escape);
       globalThis.removeEventListener?.('pagehide', leave);
+      globalThis.removeEventListener?.('pageshow', reconnect);
+      if (station)
+        globalThis.navigator?.mediaDevices?.removeEventListener?.('devicechange', reconnect);
     },
   };
 }

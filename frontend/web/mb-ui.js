@@ -221,6 +221,12 @@ async function renderMB() {
   const version = state.viewVersion;
   $('#view-content').innerHTML = `<section class="card mb-settings"><h3>Kết nối MB</h3>
     <p class="pricing-intro">Đối chiếu tiền chuyển vào để ghi nhận phí gửi xe. Dịch vụ này không chuyển tiền hoặc hoàn tiền. Thông tin đăng nhập được đọc từ cấu hình MB trên máy chủ.</p>
+    <form id="mb-manual-form" class="mb-settings-form"><h3>QR nhận phí trên vé</h3>
+      <div class="form-row vertical"><label>Số tài khoản MB nhận tiền<input id="mb-manual-account" type="text" inputmode="numeric" pattern="[0-9]{6,24}" maxlength="24" autocomplete="off" /></label></div>
+      <p class="ticket-note">Khi tắt tự đối soát, QR trên vé dùng số tài khoản này và phí đã chốt. Nhân viên kiểm tra tiền vào rồi xác nhận.</p>
+      <button type="submit" class="btn btn-primary" id="mb-manual-save" disabled>Lưu tài khoản nhận QR</button>
+      <p id="mb-manual-status" class="ticket-note" role="status"></p>
+    </form>
     <p id="mb-connection-state" role="status">Đang kiểm tra dịch vụ…</p><p id="mb-admin-message" class="ticket-note" role="status"></p><p id="mb-failure-detail" class="ticket-note" hidden></p>
     <div class="form-row"><label>Giải CAPTCHA<select id="mb-captcha-mode"><option value="manual">Nhập tay</option><option id="mb-local-option" value="local" disabled>Tự động trên máy chủ</option><option id="mb-ecaptcha-option" value="ecaptcha" disabled>Tự động bằng Ecaptcha</option></select></label></div>
     <p id="mb-captcha-service-note" class="ticket-note"></p>
@@ -232,6 +238,7 @@ async function renderMB() {
       <label class="billing-check"><input id="mb-enabled" type="checkbox" />Kích hoạt chuyển khoản MB cho phiếu thu</label>
       <p class="ticket-note">Mỗi mã chuyển khoản có hiệu lực 15 phút. Đổi tài khoản hoặc tắt tích hợp sẽ dừng các mã đang chờ. Biểu phí gửi xe vẫn cần được kích hoạt riêng.</p>
       <button class="btn btn-primary" id="mb-save" type="submit">Lưu cấu hình MB</button>
+      <p id="mb-save-status" class="ticket-note" role="status"></p>
     </form></section>`;
   const poller = createVisibilityPoller();
   let disposed = false,
@@ -268,6 +275,7 @@ async function renderMB() {
       busy || ['disconnected', 'unavailable'].includes(connection?.state);
     $('#mb-refresh').disabled = busy;
     $('#mb-save').disabled = busy || configConflict || !config;
+    $('#mb-manual-save').disabled = busy || configConflict || !config;
     $('#mb-captcha-mode').disabled = busy || pending;
     if ($('#mb-captcha-submit'))
       $('#mb-captcha-submit').disabled = busy || (!!captchaId && submittedCaptchaId === captchaId);
@@ -277,6 +285,7 @@ async function renderMB() {
     if (!config || resetSettings) {
       config = data.settings;
       $('#mb-enabled').checked = config.enabled;
+      $('#mb-manual-account').value = config.manual_account_no || '';
       accountsKey = '';
       configConflict = false;
     } else configConflict = data.settings.revision !== config.revision;
@@ -442,28 +451,79 @@ async function renderMB() {
   $('#mb-disconnect').addEventListener('click', () => action('/mb/disconnect'));
   $('#mb-refresh').addEventListener('click', () => refresh());
   $('#mb-reload-settings').addEventListener('click', () => refresh(true));
-  $('#mb-settings-form').addEventListener('submit', async (event) => {
+  $('#mb-manual-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     if (!config || busy || configConflict || !valid()) return;
+    const accountNo = $('#mb-manual-account').value.trim();
+    const status = $('#mb-manual-status');
     busy = true;
     cancelRefresh();
     syncControls();
+    status.textContent = 'Đang lưu tài khoản nhận QR…';
+    try {
+      const data = await api('/mb/manual-receiver', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_no: accountNo, revision: config.revision }),
+      });
+      if (valid()) {
+        config = data.settings;
+        status.textContent = accountNo
+          ? 'Đã lưu tài khoản MB đuôi ' + accountNo.slice(-4) + '.'
+          : 'Đã xóa số tài khoản nhập tay.';
+      }
+    } catch (error) {
+      if (valid()) status.textContent = 'Chưa lưu. ' + error.message;
+    } finally {
+      busy = false;
+      if (valid()) {
+        syncControls();
+        poller.schedule(() => refresh(), 5000);
+      }
+    }
+  });
+  $('#mb-settings-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!config || busy || configConflict || !valid()) return;
+    const status = $('#mb-save-status');
+    const accountNo = $('#mb-receiver').value;
+    const enabled = $('#mb-enabled').checked;
+    if (enabled || (accountNo && accountNo !== config.account_no)) {
+      if (connection?.state !== 'connected') {
+        status.textContent = 'Chưa lưu. Kết nối MB thành công rồi chọn tài khoản nhận.';
+        return;
+      }
+      if (
+        !connection.accounts?.some(
+          (account) => account.account === accountNo && account.currency === 'VND',
+        )
+      ) {
+        status.textContent = 'Chưa lưu. Chọn tài khoản VND nhận phí trước khi kích hoạt.';
+        return;
+      }
+    }
+    busy = true;
+    cancelRefresh();
+    syncControls();
+    status.textContent = 'Đang lưu cấu hình MB…';
     try {
       const data = await api('/mb/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          account_no: $('#mb-receiver').value,
-          enabled: $('#mb-enabled').checked,
+          account_no: accountNo,
+          enabled,
           revision: config.revision,
         }),
       });
       if (valid()) {
         config = data.settings;
-        msg(config.enabled ? 'Đã kích hoạt chuyển khoản MB.' : 'Đã tắt chuyển khoản MB.');
+        status.textContent = config.enabled
+          ? 'Đã lưu và kích hoạt chuyển khoản MB.'
+          : 'Đã lưu. Chuyển khoản MB đang tắt.';
       }
     } catch (error) {
-      msg(error.message);
+      if (valid()) status.textContent = 'Chưa lưu. ' + error.message;
     } finally {
       busy = false;
       if (valid()) {

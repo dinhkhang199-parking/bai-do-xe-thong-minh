@@ -1,5 +1,6 @@
 /* global correctionMarkup, bindCorrections, $, api, badge, bindMBTransfer, cameraClosers, canWrite, createVisibilityPoller, emptyState, esc, formatTime, icon, initQuickPaymentQR, jsQR, mbMonitorMessage, mbTransferMarkup, openQuickPaymentQR, previewCleanups, showView, state, statusBadge, stopMBTransfer, toast */
 /* exported renderPayments, renderPricing, qrLookupMarkup, bindQRLookup, initTicketTools */
+/* global bindLaneDisplay, showDisplayPairing */
 'use strict';
 
 function money(value) {
@@ -21,10 +22,11 @@ function ticketAction(id, label = 'Vé QR / thu phí') {
 async function renderPayments() {
   const version = state.viewVersion;
   $('#view-content').innerHTML = `<section class="card payments-page">
-    <div class="card-heading"><h3>Thanh toán &amp; phiếu thu</h3><div class="row-actions">${canWrite() ? '<button type="button" class="btn btn-primary" id="payments-create-qr">Tạo QR thanh toán</button>' : ''}<span class="count-chip" id="payments-count">Đang tải…</span></div></div>
+    <div class="card-heading"><h3>Thanh toán &amp; phiếu thu</h3><div class="row-actions">${canWrite() ? '<button type="button" class="btn btn-primary" id="payments-create-qr" aria-describedby="payments-qr-help" disabled>Tạo QR tự đối soát</button>' : ''}<span class="count-chip" id="payments-count">Đang tải…</span></div></div>
     <p class="pricing-intro">Chọn vé đã xác nhận xe ra để thu tiền hoặc xem lại phiếu thu.</p>
-    ${canWrite() ? '<p class="ticket-note">QR nhập số tiền và QR theo vé hỗ trợ tự đối soát khi kết nối MB sẵn sàng.</p>' : ''}
+    ${canWrite() ? '<p class="ticket-note" id="payments-qr-help"></p>' : ''}
     <div id="payments-notices"></div>
+    ${canWrite() ? '<button class="btn btn-soft" type="button" id="display-pair">Ghép màn hình khách</button><div id="display-pair-info" role="status" hidden></div>' : ''}
     <div class="form-row payments-filters"><label>Trạng thái phí<select id="payments-filter"><option value="">Tất cả</option><option value="unpaid">Chưa thu tiền</option><option value="paid">Đã thu tiền</option><option value="refunded">Đã hoàn tiền</option><option value="unconfigured">Chưa có biểu phí</option></select></label>
       <label>Tìm vé<input id="payments-search" type="search" maxlength="100" placeholder="Biển số hoặc mã vé" /></label>
       ${canWrite() ? '<button type="button" class="btn btn-soft" id="payments-entry">Ghi nhận xe vào</button>' : ''}</div>
@@ -56,10 +58,17 @@ async function renderPayments() {
       .filter((t) => t.enabled)
       .map((t) => vehicleLabel(t.vehicle_type));
     const admin = state.user?.role === 'admin';
+    const createQR = $('#payments-create-qr');
+    if (createQR) {
+      createQR.disabled = !config.mb_enabled;
+      $('#payments-qr-help').textContent = config.mb_enabled
+        ? 'Dùng QR tự đối soát để thu một khoản nhập tay. Để thu phí theo vé, chọn Thanh toán ở dòng của xe.'
+        : 'QR tự đối soát cần bật kết nối MB tự động. Để thu phí theo vé, chọn Thanh toán ở dòng của xe.';
+    }
     $('#payments-notices').innerHTML = `<div class="payment-setup">
       <p><strong>${enabled.length ? 'Đang tính phí: ' + esc(enabled.join(', ')) : 'Tính phí gửi xe chưa được bật.'}</strong> ${enabled.length ? 'Giá đã lưu trên từng vé được giữ nguyên.' : 'Mở Biểu phí, chỉnh mức tiền rồi kích hoạt để áp dụng cho vé mới.'}</p>
       <p>Vé tạo trước khi bật biểu phí không tự bị tính phí hồi tố.</p>
-      <p>${config.mb_enabled ? 'Chuyển khoản MB đã được kích hoạt.' : config.receiver_saved ? 'Tài khoản MB mặc định đã lưu, nhưng chuyển khoản MB chưa được kích hoạt.' : 'Chuyển khoản MB chưa được thiết lập.'} ${!admin && !enabled.length ? 'Nhờ quản trị viên cấu hình biểu phí trước khi thu.' : ''}</p>
+      <p>${config.mb_enabled ? 'Chuyển khoản MB tự động đã được kích hoạt.' : config.receiver_saved ? 'Tài khoản MB mặc định đã lưu.' : 'Chuyển khoản MB chưa được thiết lập.'} ${!admin && !enabled.length ? 'Nhờ quản trị viên cấu hình biểu phí trước khi thu.' : ''}</p>
       ${admin ? `<div class="row-actions"><button class="btn btn-soft" type="button" id="payments-pricing">Mở biểu phí</button><button class="btn btn-soft" type="button" id="payments-bank">Mở kết nối MB</button></div>` : ''}
     </div>`;
     $('#payments-pricing')?.addEventListener('click', () => showView('pricing'));
@@ -117,6 +126,8 @@ async function renderPayments() {
       if (!alive() || current !== request) return;
       offset = nextOffset;
       total = data.total || 0;
+      if (nextOffset > 0 && nextOffset >= total)
+        return load(Math.floor((Math.max(1, total) - 1) / 50) * 50);
       notices(data.configuration || {});
       rows(data.items || []);
       $('#payments-count').textContent = `${(data.items || []).length} / ${total} vé`;
@@ -130,6 +141,7 @@ async function renderPayments() {
     }
   }
   $('#payments-entry')?.addEventListener('click', () => showView('entry'));
+  $('#display-pair')?.addEventListener('click', () => showDisplayPairing());
   $('#payments-create-qr')?.addEventListener('click', () => openQuickPaymentQR());
   $('#payments-filter').addEventListener('change', () => load(0));
   $('#payments-search').addEventListener('input', () => {
@@ -232,8 +244,21 @@ async function renderPayments() {
   );
   $('#quick-history-next').addEventListener('click', () => history(historyOffset + 25));
   $('#quick-history-retry').addEventListener('click', () => history(historyTarget));
+  const refreshAfterTicket = async () => {
+    if (!alive()) return;
+    const ticket = document.activeElement?.dataset?.ticketPass;
+    await load(offset);
+    if (ticket && alive() && document.activeElement === document.body) {
+      const rowButton = $('#payments-body').querySelector(
+        `[data-ticket-pass="${CSS.escape(ticket)}"]`,
+      );
+      (rowButton || $('#payments-search')).focus();
+    }
+  };
+  $('#ticket-dialog').addEventListener('close', refreshAfterTicket);
   previewCleanups.push(() => {
     disposed = true;
+    $('#ticket-dialog').removeEventListener('close', refreshAfterTicket);
     historyPoll.dispose();
     clearTimeout(timer);
     historyPoll.clear();
@@ -253,9 +278,11 @@ function closeTicketPass() {
   ticketPassGeneration++;
   ticketPassController?.abort();
   const dialog = $('#ticket-dialog');
-  if (dialog.open) dialog.close();
+  if (dialog.open) {
+    dialog.close();
+    ticketPassReturnFocus?.focus();
+  }
   document.body?.classList.remove('printing-ticket');
-  ticketPassReturnFocus?.focus();
 }
 async function openTicketPass(id) {
   stopMBTransfer();
@@ -277,7 +304,15 @@ async function openTicketPass(id) {
     if (generation !== ticketPassGeneration || !dialog.open) return;
     const t = data.ticket,
       f = data.finance,
-      receipt = f.receipt;
+      receipt = f.receipt,
+      manualQR = data.manual_transfer_qr;
+    const defaultMethod = data.display_pending
+      ? 'display'
+      : data.mb_auto_enabled && f.amount > 0
+        ? 'mb'
+        : manualQR
+          ? 'transfer'
+          : 'cash';
     const pending = t.corrections?.cases.some((c) => ['PENDING', 'AUTHORIZED'].includes(c.status));
     const readyToDepart =
       !pending &&
@@ -309,7 +344,7 @@ async function openTicketPass(id) {
       resultAction.textContent = f.payable && !pending && canWrite() ? 'Thu tiền' : 'Xem vé';
     }
     const receiptHTML = receipt
-      ? `<dl class="ticket-facts"><div><dt>Số phiếu thu</dt><dd>${esc(receipt.receipt_id)}</dd></div><div><dt>Số tiền trên phiếu gốc</dt><dd>${money(receipt.amount)}</dd></div><div><dt>Hình thức</dt><dd>${receipt.method === 'cash' ? 'Tiền mặt' : receipt.verification === 'mb_verified' ? 'MB · đã đối soát' : 'Chuyển khoản · xác nhận thủ công'}</dd></div>${receipt.bank_reference ? `<div><dt>Mã giao dịch MB</dt><dd>${esc(receipt.bank_reference)}</dd></div>` : ''}<div><dt>Khách đưa</dt><dd>${money(receipt.received_amount)}</dd></div><div><dt>Tiền thừa</dt><dd>${money(receipt.change_amount)}</dd></div><div><dt>Người thu</dt><dd>${esc(receipt.paid_by)}</dd></div><div><dt>Lúc thu</dt><dd>${formatTime(receipt.paid_at)}</dd></div></dl>`
+      ? `<dl class="ticket-facts"><div><dt>Số phiếu thu</dt><dd>${esc(receipt.receipt_id)}</dd></div><div><dt>Số tiền trên phiếu gốc</dt><dd>${money(receipt.amount)}</dd></div><div><dt>Hình thức</dt><dd>${receipt.method === 'cash' ? 'Tiền mặt' : receipt.verification === 'mb_verified' ? 'MB · đã đối soát' : 'Chuyển khoản · xác nhận thủ công'}</dd></div>${receipt.bank_reference ? `<div><dt>Mã giao dịch MB</dt><dd>${esc(receipt.bank_reference)}</dd></div>` : ''}${receipt.method === 'cash' ? `<div><dt>Khách đưa</dt><dd>${money(receipt.received_amount)}</dd></div><div><dt>Tiền thừa</dt><dd>${money(receipt.change_amount)}</dd></div>` : ''}<div><dt>Người thu</dt><dd>${esc(receipt.paid_by)}</dd></div><div><dt>Lúc thu</dt><dd>${formatTime(receipt.paid_at)}</dd></div></dl>`
       : '';
     content.innerHTML = `<div class="ticket-layout"><section class="ticket-pass">
       <h3>Bãi đỗ xe thông minh · Vé gửi xe</h3><p class="ticket-plate">${esc(t.plate_entry || 'Chưa rõ biển số')}</p>
@@ -317,9 +352,10 @@ async function openTicketPass(id) {
       <img class="ticket-qr-image" src="${esc(data.qr_image)}" alt="Mã QR của vé ${esc(t.ticket_id)}" />
       <p class="ticket-code">${esc(t.ticket_id)}</p>
       <div id="mb-qr-display" class="mb-qr-display"></div>
+      ${manualQR ? `<div class="manual-transfer-qr no-print"><strong>QR thanh toán MB · ${money(f.amount)}</strong><img class="mb-transfer-qr" src="${esc(manualQR.qr_image)}" alt="QR chuyển khoản phí gửi xe" /><p>MB · ${esc(manualQR.account_no)}</p><p>Nội dung: ${esc(manualQR.reference)}</p></div>` : ''}
       <dl class="ticket-facts"><div><dt>Loại xe</dt><dd>${vehicleLabel(t.vehicle_type)}</dd></div><div><dt>Giờ vào</dt><dd>${formatTime(t.entry_time)}</dd></div><div><dt>Giờ đối chiếu xe ra</dt><dd>${formatTime(t.exit_time)}</dd></div>${t.fee_cutoff_at ? `<div><dt>Giờ duyệt và chốt phí</dt><dd>${formatTime(t.fee_cutoff_at)}</dd></div>` : ''}${t.departed_at || t.status === 'EXIT_APPROVED' ? `<div><dt>Xe qua cổng</dt><dd>${t.departed_at ? formatTime(t.departed_at) : 'Chưa xác nhận'}</dd></div>` : ''}</dl>
       ${t.shifts?.payment ? `<p>Thu tiền ở ca ${esc(t.shifts.payment)}</p>` : ''}${t.shifts?.departure ? `<p>Xe qua cổng ở ca ${esc(t.shifts.departure)}</p>` : ''}
-      <p class="ticket-note">Giữ vé để đối chiếu khi lấy xe. Mã QR không xác nhận đã thu tiền.</p>
+      <p class="ticket-note ticket-lookup-note">Giữ vé để đối chiếu khi lấy xe.</p>
       <div class="row-actions no-print"><button type="button" class="btn btn-soft" id="ticket-print">In vé / phiếu thu</button><a class="btn btn-soft" href="${esc(data.qr_image)}" download="ve-${esc(t.ticket_id)}.png">Tải QR</a></div>
     </section><section class="ticket-charge"><h3>Phí gửi xe</h3><p>${badge(label, f.state === 'paid' ? 'success' : 'warning')}</p><strong class="ticket-amount">${money(f.amount)}</strong>
       ${f.duration_minutes != null ? `<p class="ticket-note">Thời gian gửi: ${f.duration_minutes} phút</p>` : ''}
@@ -329,7 +365,7 @@ async function openTicketPass(id) {
       ${
         !pending && f.payable && canWrite()
           ? `<form id="ticket-payment-form" class="no-print">
-        <div class="form-row vertical"><label>Hình thức thu<select id="payment-method"><option value="cash" ${data.mb_auto_enabled && f.amount > 0 ? '' : 'selected'}>Tiền mặt</option><option value="mb" ${data.mb_auto_enabled && f.amount > 0 ? 'selected' : ''}>MB tự động</option><option value="transfer">Chuyển khoản · xác nhận thủ công</option></select></label>
+        <div class="form-row vertical"><label>Hình thức thu<select id="payment-method"><option value="cash" ${defaultMethod === 'cash' ? 'selected' : ''}>Tiền mặt</option>${data.mb_auto_enabled && f.amount > 0 ? `<option value="mb" ${defaultMethod === 'mb' ? 'selected' : ''}>MB tự động</option>` : ''}${data.lane_display && f.amount > 0 ? `<option value="display" ${defaultMethod === 'display' ? 'selected' : ''}>Chuyển khoản · màn hình khách</option>` : ''}<option value="transfer" ${defaultMethod === 'transfer' ? 'selected' : ''}>Chuyển khoản · xác nhận thủ công</option></select></label>
         <label id="payment-cash-label">Tiền khách đưa (đ)<input id="payment-received" type="number" min="${f.amount}" step="1" value="${f.amount}" required /></label></div>
         <p id="payment-change" class="ticket-note" role="status">Tiền thừa: ${money(0)}</p>
         <label class="billing-check" id="payment-confirm-label"><input id="payment-confirmed" type="checkbox" required />Tôi đã nhận đủ tiền</label>
@@ -337,6 +373,7 @@ async function openTicketPass(id) {
         <p id="payment-error" class="workflow-error" role="alert" hidden></p>
         <button id="payment-submit" type="submit" class="btn btn-primary btn-block" disabled>Xác nhận đã thu ${money(f.amount)}</button>
         ${mbTransferMarkup()}
+        ${data.lane_display && f.amount > 0 ? '<section id="lane-transfer-panel" hidden><p id="lane-transfer-note" role="status"></p><div class="row-actions"><button class="btn btn-primary" type="button" id="lane-simulate" hidden>Mô phỏng tiền đã vào</button><button class="btn btn-soft" type="button" id="lane-stop" hidden>Dừng hiển thị QR</button><button class="btn btn-soft" type="button" id="lane-retry" hidden>Gửi lại mã theo vé</button></div></section>' : ''}
       </form>`
           : ''
       }
@@ -346,7 +383,8 @@ async function openTicketPass(id) {
       window.print();
     });
     if (t.corrections && canWrite()) bindCorrections(t, f);
-    if (!pending && f.payable && canWrite()) bindPayment(t.ticket_id, f, generation);
+    if (!pending && f.payable && canWrite())
+      bindPayment(t.ticket_id, f, generation, data.lane_display && f.amount > 0);
     if (readyToDepart) {
       const depart = $('#ticket-depart');
       $('#departure-refresh').addEventListener('click', () => openTicketPass(id));
@@ -383,15 +421,16 @@ async function openTicketPass(id) {
     $('#ticket-retry').addEventListener('click', () => openTicketPass(id));
   }
 }
-function bindPayment(id, finance, generation) {
+function bindPayment(id, finance, generation, hasDisplay) {
   const method = $('#payment-method'),
     received = $('#payment-received'),
     confirm = $('#payment-confirmed'),
     button = $('#payment-submit');
   let pending = false;
   const mb = bindMBTransfer(id, generation);
+  const screen = hasDisplay ? bindLaneDisplay(id, generation) : null;
   const update = () => {
-    const isMB = method.value === 'mb',
+    const isMB = method.value === 'mb' || method.value === 'display',
       isCash = method.value === 'cash',
       amount = Number(received.value);
     $('#ticket-dialog').dataset.paymentMode = method.value;
@@ -418,6 +457,8 @@ function bindPayment(id, finance, generation) {
     update();
     if (method.value === 'mb') mb.select();
     else mb.hide();
+    if (method.value === 'display') screen?.select();
+    else screen?.hide();
   });
   received.addEventListener('input', update);
   confirm.addEventListener('change', update);
@@ -461,6 +502,7 @@ function bindPayment(id, finance, generation) {
   });
   update();
   if (method.value === 'mb') mb.select();
+  if (method.value === 'display') screen?.select();
 }
 function qrLookupMarkup() {
   return `<section class="qr-lookup"><label for="qr-ticket-input">Tìm vé bằng QR</label>

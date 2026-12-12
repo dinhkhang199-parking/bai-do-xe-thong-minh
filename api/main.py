@@ -33,6 +33,7 @@ from api.schemas import (
     ListResponse,
     MBCaptchaInput,
     MBConnectInput,
+    MBManualReceiverInput,
     MBSettingsInput,
     OperationSummaryResponse,
     PaymentInput,
@@ -92,6 +93,7 @@ from backend.db import (
     update_app_user_active,
     update_app_user_role,
 )
+from backend.lane_display import display
 from backend.logging_config import get_logger, setup_logging
 from backend.monitoring import finish_request_context, start_request_context
 from backend.openai_vision_adapter import vision_configuration_status
@@ -740,6 +742,7 @@ def vehicle_entry(
 
 
 @app.post("/vehicle/exit")
+@app.post("/vehicle/exit/rfid")
 def vehicle_exit(
     request: Request,
     ticket_id: str = Form(...),
@@ -751,12 +754,37 @@ def vehicle_exit(
     manual_only: bool = Form(default=False),
     user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
 ):
+    automatic_rfid = request.url.path.endswith("/rfid")
     enforce_write_rate_limit(request, user)
+    if automatic_rfid and (
+        not rfid_uid or not scan_token or plate_text or manual_only or ai_review_confirmed
+    ):
+        raise HTTPException(status_code=400, detail="Cần thẻ RFID và kết quả quét ảnh xe ra.")
     validate_upload(file)
     saved_path = save_uploaded_file(file, "api_exit")
     processed = _confirmation_scan(
         saved_path, plate_text, scan_token, manual_only, ai_review_confirmed, user
     )
+    ocr = processed.ocr
+    ocr_review_required = bool(ocr.get("review_required"))
+    if automatic_rfid:
+        if not processed.plate_text or ocr.get("is_usable") is not True or (
+            ocr.get("ambiguous") or ocr.get("ocr_disagreement") or ocr.get("ai_error")
+        ):
+            raise HTTPException(
+                status_code=409, detail="Chưa đọc chắc biển số xe ra. Hãy đối chiếu ảnh."
+            )
+        # The structured AI response asks for manual comparison by default.
+        # For RFID checkout the service compares its reading with the plate on the same card's ticket.
+        analysis = ocr.get("ai_analysis") or {}
+        if (
+            ocr.get("ocr_engine") == "openai-vision"
+            and ocr.get("ai_status") == "analyzed"
+            and analysis.get("readable") is True
+            and analysis.get("plate_count") == 1
+            and not analysis.get("uncertain_characters")
+        ):
+            ocr_review_required = False
     final_plate = (plate_text or processed.plate_text).strip()
     manual_override = ai_review_confirmed or bool(
         plate_text
@@ -773,7 +801,7 @@ def vehicle_exit(
         ocr_engine=processed.ocr.get("ocr_engine"),
         ocr_text=processed.plate_text,
         manual_override=manual_override,
-        ocr_review_required=bool(processed.ocr.get("review_required")),
+        ocr_review_required=ocr_review_required,
         actor=user,
     )
     if not result.get("success"):
@@ -1062,7 +1090,15 @@ def find_ticket_qr(
 
 @app.get("/tickets/{ticket_id}/pass")
 def ticket_qr_pass(ticket_id: str, user: AuthUser = Depends(require_roles(*ALL_ROLES))):
-    data = billing.ticket_pass(ticket_id)
+    data = billing.ticket_pass(ticket_id, include_manual_qr=user.role in WRITE_ROLES)
+    data["lane_display"] = bool(
+        display.url
+        and user.role in WRITE_ROLES
+        and (data["mb_auto_enabled"] or demo_operations.enabled())
+    )
+    data["display_pending"] = bool(
+        data["lane_display"] and display.for_ticket(ticket_id)["state"] == "pending"
+    )
     if user.role not in WRITE_ROLES:
         data["ticket"].pop("corrections", None)
     response = ok(data)
@@ -1084,6 +1120,51 @@ def pay_ticket(
 ):
     enforce_write_rate_limit(request, user)
     return ok(billing.record_payment(ticket_id, **payload.model_dump(), actor=user))
+
+
+@app.get("/lane-display/pair")
+def display_pair(_: AuthUser = Depends(require_roles(*WRITE_ROLES))):
+    response = ok(display.pairing())
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/tickets/{ticket_id}/lane-display")
+def select_display(
+    ticket_id: str, request: Request, user: AuthUser = Depends(require_roles(*WRITE_ROLES))
+):
+    enforce_write_rate_limit(request, user)
+    return ok(display.select(ticket_id, user))
+
+
+@app.get("/tickets/{ticket_id}/lane-display")
+def ticket_display_status(ticket_id: str, _: AuthUser = Depends(require_roles(*WRITE_ROLES))):
+    response = ok(display.for_ticket(ticket_id))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/tickets/{ticket_id}/lane-display/stop")
+def stop_display(
+    ticket_id: str,
+    request: Request,
+    code: str = Form(..., max_length=64),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    display.stop(ticket_id, code)
+    return ok({})
+
+
+@app.post("/tickets/{ticket_id}/lane-display/simulate")
+def simulate_display_payment(
+    ticket_id: str,
+    request: Request,
+    code: str = Form(..., max_length=64),
+    user: AuthUser = Depends(require_roles(*WRITE_ROLES)),
+):
+    enforce_write_rate_limit(request, user)
+    return ok(display.simulate(ticket_id, code, user))
 
 
 @app.get("/mb/status")
@@ -1135,6 +1216,16 @@ def mb_settings(
 ):
     enforce_write_rate_limit(request, user)
     return ok({"settings": mb_payments.save_settings(**payload.model_dump(), actor=user)})
+
+
+@app.put("/mb/manual-receiver")
+def mb_manual_receiver(
+    payload: MBManualReceiverInput,
+    request: Request,
+    user: AuthUser = Depends(require_roles("admin")),
+):
+    enforce_write_rate_limit(request, user)
+    return ok({"settings": mb_payments.save_manual_receiver(**payload.model_dump(), actor=user)})
 
 
 @app.post("/tickets/{ticket_id}/mb-order")

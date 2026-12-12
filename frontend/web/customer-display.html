@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Thanh toán phí gửi xe</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: 'Segoe UI', system-ui, sans-serif;
+        color: #163345;
+        background: #e9f2f1;
+      }
+      body {
+        min-height: 100svh;
+        margin: 0;
+        display: grid;
+        place-items: center;
+      }
+      main {
+        width: min(88vw, 32rem);
+        text-align: center;
+        padding: 1.25rem 0;
+      }
+      h1 {
+        font-size: clamp(1.4rem, 5vw, 2.2rem);
+        margin: 0.4rem 0;
+      }
+      #amount {
+        display: block;
+        font-weight: 750;
+        font-size: clamp(2rem, 10vw, 4rem);
+      }
+      #qr {
+        display: block;
+        width: min(78vw, 48svh, 25rem);
+        height: auto;
+        margin: 1rem auto;
+        image-rendering: pixelated;
+      }
+      #qr[hidden],
+      [hidden] {
+        display: none;
+      }
+      #detail {
+        overflow-wrap: anywhere;
+      }
+    </style>
+    <script src="/screen.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <p id="mode" hidden>Demo ngoại tuyến · Không chuyển tiền thật</p>
+      <h1 id="status" aria-live="polite">Đang kết nối quầy thu phí</h1>
+      <strong id="amount"></strong>
+      <img id="qr" alt="QR thanh toán của lượt gửi đang thu" hidden />
+      <p id="detail"></p>
+    </main>
+  </body>
+</html>

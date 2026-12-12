@@ -19,9 +19,11 @@ function closeQuickPaymentQR() {
   quickQRGeneration++;
   quickQRController?.abort();
   quickQRPoll?.clear();
-  if ($('#quick-qr-dialog').open) $('#quick-qr-dialog').close();
+  if ($('#quick-qr-dialog').open) {
+    $('#quick-qr-dialog').close();
+    quickQRFocus?.focus();
+  }
   document.body?.classList.remove('printing-quick-receipt');
-  quickQRFocus?.focus();
 }
 function openQuickPaymentQR(code = null) {
   if (code != null && typeof code !== 'string') code = null;

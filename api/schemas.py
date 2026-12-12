@@ -41,6 +41,12 @@ class MBSettingsInput(BaseModel):
     revision: int = Field(ge=1)
 
 
+class MBManualReceiverInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    account_no: str = Field(max_length=24, pattern="^(?:[0-9]{6,24})?$")
+    revision: int = Field(ge=1)
+
+
 class MBCaptchaInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     id: str = Field(min_length=32, max_length=32, pattern="^[a-f0-9]+$")

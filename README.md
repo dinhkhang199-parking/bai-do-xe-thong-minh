@@ -23,6 +23,15 @@ Lock gồm cả dependency test/local OCR. Nếu chỉ dùng web và vision đã
 | Demo ngoại tuyến trên máy bảo vệ | `start_demo.bat` | `http://127.0.0.1:8001`, DB riêng trong `work/offline-demo`; OCR nhập tay, bank tắt, thiết bị mô phỏng |
 | Dùng cấu hình/dữ liệu hiện có | `start.bat` | `http://127.0.0.1:8000`, đọc `.env`; không tạo tài khoản demo hoặc đăng nhập MB |
 
+### Dùng điện thoại thứ hai làm màn hình QR tại quầy
+
+1. Cho điện thoại và laptop dùng chung Wi-Fi riêng của quầy. Trên laptop chạy `ipconfig` để xem IPv4 của bộ điều hợp Wi-Fi. Ví dụ với laptop có IP `192.168.1.20`, chạy `.venv\Scripts\python.exe scripts/serve.py --demo --display-host 192.168.1.20 --open-browser`. Thay địa chỉ ví dụ bằng IP thật. Màn hình bảo vệ ở cổng 8001 trên laptop, điện thoại dùng cổng 8002. Nếu Windows hỏi quyền mạng, chọn mạng riêng.
+2. Trong **Thanh toán → Ghép màn hình khách**, dùng camera điện thoại 2 quét mã ghép và mở trang. Giữ trang này ở phía khách. Điện thoại nhớ lần ghép khi địa chỉ và dữ liệu ứng dụng giữ nguyên.
+3. Bảo vệ đối chiếu đúng thẻ/vé và biển số, mở **Thu tiền → Hình thức thu → Chuyển khoản · màn hình khách**. Điện thoại tự hiện QR của vé và phí đã chốt. Mỗi màn hình phục vụ một làn thu. Muốn đổi lượt đang hiển thị, mở lại vé đó và chọn **Dừng hiển thị QR**. Dừng hiển thị chỉ ẩn mã trên màn hình; nếu khách có thể đã chuyển, kiểm tra giao dịch trước khi đổi hình thức thu.
+4. Trong demo, QR ghi rõ số tiền mô phỏng. Bấm **Mô phỏng tiền đã vào** trên laptop để tạo phiếu thu thử. Trong bản có MB đã kết nối và kích hoạt, dùng `.venv\Scripts\python.exe scripts/serve.py --display-host 192.168.1.20 --open-browser` với IP của laptop (cổng 8000/8001). Khách quét bằng app ngân hàng trên máy của họ, kiểm tra số tiền và xác nhận. Màn hình báo **Đã thanh toán** sau khi có phiếu thu từ đối soát. Bảo vệ vẫn xác nhận xe đã ra sau khi quan sát xe qua.
+
+Trang điện thoại chỉ đọc mã hiện tại. Khi mất kết nối, mã bị ẩn. Khi khởi động lại, mở lại vé đang thu và chọn lại màn hình khách để hiển thị mã còn hiệu lực.
+
 Hai launcher dùng `.venv` nếu có, kiểm tra dependency/cổng/signing key, chỉ mở browser sau readiness đạt. Nếu cổng đã dùng, không dừng process khác; chọn `--port` khác bằng CLI.
 
 ```powershell
@@ -46,6 +55,10 @@ Demo có nhãn trên trang đăng nhập và các màn hình nghiệp vụ; mỗ
 `.env.example` chỉ là mẫu; không ghi đè `.env` đang dùng. Tạo khóa ký bằng `python scripts/configure_security.py` nếu chưa có. Không đưa `.env`, `.mb_bridge_token`, DB, ảnh khách hoặc log vận hành vào Git. Mặc định runtime ở `~/plate_demo_data`; `ITS_BASE_DIR` có thể đổi. `ITS_LOAD_ENV=false` dùng cho demo/test để không nạp cấu hình cá nhân.
 
 Vision chọn bằng `ITS_OPENAI_VISION_MODEL`, `ITS_OPENAI_BASE_URL`, `ITS_OPENAI_API_MODE`; cần provider/9Router đang chạy và khóa hợp lệ. Không có model cố định trong kiến trúc. Webcam trình duyệt cần localhost/HTTPS và quyền camera; chưa có kết nối IP/RTSP thật. MB worker khởi động riêng bằng `scripts/start_mb_bridge.py`; khởi động worker không đồng nghĩa đã đăng nhập. Xem `docs/MB_INTEGRATION.md` và `docs/AUTO_MB_AND_FAST_GATE.md`.
+
+Tại **Xe vào → Mở camera**, chọn nguồn video và kiểm tra hình trực tiếp. Nếu dùng iPhone qua USB, phần mềm webcam trên máy phải cung cấp nguồn video của iPhone cho Edge. Chọn ô **Quẹt thẻ để chụp** và quẹt đầu đọc ở chế độ bàn phím kết thúc bằng Enter. Ảnh tĩnh và thẻ được giữ cùng nhau trong khi đọc biển. Đối chiếu ảnh, sửa biển nếu cần rồi bấm **Xác nhận xe vào**. Camera tiếp tục mở cho xe kế tiếp. Trong demo ngoại tuyến, nhập biển trên ảnh bằng tay.
+
+**Trạm xe vào dùng iPhone và RFID trên Windows.** Khi hệ thống chưa chạy, mở `start_tram_xe_vao.bat` để khởi động Camo Studio và ứng dụng bãi xe. Mở Camo Camera trên iPhone và chọn iPhone làm nguồn trong Camo Studio lần đầu. Trong cùng trình duyệt và địa chỉ trạm, vào **Xe vào → Mở camera**, cấp quyền, chọn **Camo** và nhìn thấy biển số rồi tích **Dùng máy này làm trạm xe vào**. Lần sau, sau khi đăng nhập bằng tài khoản có quyền ghi vé, trạm vào thẳng **Xe vào**, mở đúng nguồn đã lưu và đặt con trỏ vào ô quẹt thẻ. Nếu USB bị rút, cắm lại và giữ Camo mở trên iPhone. Khi Windows báo lại thiết bị video, trạm tự kết nối lại. Camo có thể vẫn phát khung xám khi mất iPhone, nên kiểm tra hình biển số trước khi quẹt. Đầu đọc RFID USB gửi mã thẻ như bàn phím, kết thúc bằng Enter. Bỏ tích chế độ trạm để đổi camera hoặc quay lại màn Tổng quan khi đăng nhập.
 
 ## Luồng nghiệp vụ
 

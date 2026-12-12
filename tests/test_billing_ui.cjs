@@ -26,6 +26,9 @@ function element(extra = {}) {
     addEventListener(name, fn) {
       this.listeners[name] = fn;
     },
+    removeEventListener(name, fn) {
+      if (this.listeners[name] === fn) delete this.listeners[name];
+    },
     focus() {
       this.focused = true;
     },
@@ -523,6 +526,7 @@ test('payments page explains disabled pricing and exposes setup without enabling
   await vm.runInContext('renderPayments()', ui.ctx);
   assert.match(ui.get('#payments-notices').innerHTML, /Tính phí gửi xe chưa được bật/);
   assert.match(ui.get('#payments-notices').innerHTML, /mặc định đã lưu/);
+  assert.equal(ui.get('#payments-create-qr').disabled, true);
   assert.match(ui.get('#payments-body').innerHTML, /Chưa có biểu phí/);
   assert.match(ui.get('#payments-body').innerHTML, /data-ticket-pass="OLD"/);
   ui.get('#payments-pricing').listeners.click();
@@ -532,6 +536,37 @@ test('payments page explains disabled pricing and exposes setup without enabling
     ['/payments?limit=50&offset=0', '/payments/qr-requests?limit=25&offset=0'],
   );
   assert.ok(calls.every((c) => !c.opts.method));
+});
+
+test('closing a ticket refreshes its payment row with the current filter', async () => {
+  let paid = false;
+  const ui = setup({
+    state: { view: 'payments', viewVersion: 1 },
+    api: async (url) => {
+      if (!url.startsWith('/payments?')) return { items: [], total: 0 };
+      const query = new URL(url, 'http://localhost').searchParams;
+      const items =
+        paid && query.get('payment_state') === 'unpaid'
+          ? []
+          : [
+              {
+                ticket_id: 'T1',
+                plate_entry: '17-B4 029.86',
+                payment_state: 'unpaid',
+                amount: 3000,
+              },
+            ];
+      return { items, total: items.length };
+    },
+  });
+  ui.get('#payments-filter').value = 'unpaid';
+  await vm.runInContext('renderPayments()', ui.ctx);
+  assert.match(ui.get('#payments-body').innerHTML, /data-ticket-pass="T1"/);
+  paid = true;
+  await ui.get('#ticket-dialog').listeners.close();
+  assert.doesNotMatch(ui.get('#payments-body').innerHTML, /data-ticket-pass="T1"/);
+  ui.cleanups.forEach((dispose) => dispose());
+  assert.equal(ui.get('#ticket-dialog').listeners.close, undefined);
 });
 
 test('payment rows provide collection and receipt actions according to state', async () => {
@@ -551,6 +586,7 @@ test('payment rows provide collection and receipt actions according to state', a
   assert.match(html, /Thanh toán/);
   assert.match(html, /Xem phiếu thu/);
   assert.match(html, /MB · đã đối soát/);
+  assert.equal(ui.get('#payments-create-qr').disabled, false);
   assert.doesNotMatch(ui.get('#payments-notices').innerHTML, /id="payments-pricing"/);
 });
 
@@ -830,6 +866,32 @@ test('MB polling recovers after network errors without automatically logging in'
   await [...ui.timers.values()][0].fn();
   assert.equal(ui.get('#mb-admin-message').textContent, '');
   assert.ok(ui.calls.every((call) => call.url === '/mb/status'));
+});
+
+test('MB save explains missing connection or receiver and confirms activation beside the button', async () => {
+  const receiver = { account: '123456', name: 'Fixture', currency: 'VND' };
+  let connection = { state: 'connecting' };
+  const ui = mbPageSetup(async (url, options) => {
+    if (url === '/mb/status') return mbPageData(connection);
+    const settings = JSON.parse(options.body);
+    assert.equal(settings.account_no, receiver.account);
+    assert.equal(settings.enabled, true);
+    return { settings: { ...settings, revision: 2 } };
+  });
+  await ui.render();
+  const save = () => ui.get('#mb-settings-form').listeners.submit({ preventDefault() {} });
+  const status = ui.get('#mb-save-status');
+  ui.get('#mb-enabled').checked = true;
+  await save();
+  assert.match(status.textContent, /Chưa lưu.*Kết nối MB/);
+  connection = { state: 'connected', accounts: [receiver] };
+  await ui.get('#mb-refresh').listeners.click();
+  await save();
+  assert.match(status.textContent, /Chưa lưu.*Chọn tài khoản VND/);
+  assert.ok(ui.calls.every(({ url }) => url === '/mb/status'));
+  ui.get('#mb-receiver').value = receiver.account;
+  await save();
+  assert.match(status.textContent, /Đã lưu và kích hoạt/);
 });
 
 test('MB config changes in another session cannot silently advance the edit revision', async () => {

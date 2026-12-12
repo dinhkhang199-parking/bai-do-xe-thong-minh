@@ -96,6 +96,9 @@ def test_one_request_low_reasoning_and_two_high_detail_views(monkeypatch, tmp_pa
         assert request["reasoning_effort"] == "low" and request["max_completion_tokens"] == 2048
         images = [part for part in request["messages"][0]["content"] if part["type"] == "image_url"]
         assert len(images) == 2 and all(part["image_url"]["detail"] == "high" for part in images)
+    message = request["input" if mode == "responses" else "messages"][0]
+    prompt = message["content"][0]["text"]
+    assert all(field in prompt for field in adapter.PLATE_ANALYSIS_SCHEMA["required"])
 
 
 @pytest.mark.parametrize(

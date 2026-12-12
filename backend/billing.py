@@ -435,11 +435,13 @@ def payment_overview(query="", payment_state="", limit=50, offset=0, db_path=Non
                 "SELECT vehicle_type,enabled FROM parking_tariffs ORDER BY vehicle_type"
             )
         ]
-        bank = conn.execute("SELECT enabled,account_no FROM mb_settings WHERE id=1").fetchone()
+        bank = conn.execute(
+            "SELECT enabled,account_no,manual_account_no FROM mb_settings WHERE id=1"
+        ).fetchone()
         configuration = {
             "tariffs": tariffs,
             "mb_enabled": bool(bank and bank[0]),
-            "receiver_saved": bool(bank and bank[1]),
+            "receiver_saved": bool(bank and (bank[1] or bank[2])),
         }
     return {
         "items": items,
@@ -451,10 +453,10 @@ def payment_overview(query="", payment_state="", limit=50, offset=0, db_path=Non
     }
 
 
-def ticket_pass(ticket_id, db_path=None):
+def ticket_pass(ticket_id, db_path=None, *, include_manual_qr=False):
     import qrcode
 
-    from backend import demo_corrections, demo_operations
+    from backend import demo_corrections, demo_operations, mb_payments
 
     with transaction(db_path) as conn:
         ticket = _ticket(conn, ticket_id)
@@ -466,9 +468,22 @@ def ticket_pass(ticket_id, db_path=None):
                 )
             )
         finance = _finance(conn, ticket)
-        automatic_mb = bool(
-            conn.execute("SELECT enabled FROM mb_settings WHERE id=1").fetchone()[0]
-        )
+        bank = conn.execute(
+            "SELECT enabled,manual_account_no,account_no FROM mb_settings WHERE id=1"
+        ).fetchone()
+    manual_qr = None
+    receiver = bank["manual_account_no"] or bank["account_no"]
+    if (
+        include_manual_qr
+        and receiver
+        and not bank["enabled"]
+        and not demo_operations.enabled()
+        and finance["payable"]
+        and finance["amount"] > 0
+    ):
+        reference = "QR" + finance["quote_id"][:16].upper()
+        _, qr_image = mb_payments.transfer_qr(receiver, finance["amount"], reference)
+        manual_qr = {"account_no": receiver, "reference": reference, "qr_image": qr_image}
     payload = "ITS1:" + ticket.pop("qr_token")
     ticket.pop("policy_json", None)
     image = qrcode.make(payload, box_size=8, border=4)
@@ -478,7 +493,8 @@ def ticket_pass(ticket_id, db_path=None):
         "ticket": ticket,
         "finance": finance,
         "qr_payload": payload,
-        "mb_auto_enabled": automatic_mb,
+        "mb_auto_enabled": bool(bank["enabled"]),
+        "manual_transfer_qr": manual_qr,
         "qr_image": "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode(),
     }
 
